@@ -35,7 +35,7 @@ MANUAL_TARGETS_STR = os.environ.get("MANUAL_CF_TARGETS", "")
 MANUAL_CF_TARGETS = [t.strip() for t in MANUAL_TARGETS_STR.split(",") if t.strip()] if MANUAL_TARGETS_STR else []
 
 EXTERNAL_DOMAINS_URL = os.environ.get(
-    "https://raw.githubusercontent.com/leung7963/CFIPS/main/domain"
+    "https://raw.githubusercontent.com/leung7963/CFIPS/main/DOMAIN"
 )
 
 DNS_TIMEOUT = int(os.environ.get("DNS_TIMEOUT", "5"))
