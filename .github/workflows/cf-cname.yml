@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       sub_domains:
-        description: '子域名列表（逗号分隔，留空则用仓库变量 SUB_DOMAINS）'
+        description: '1-1,1-2,2-1,2-2'
         required: false
         default: ''
       auto_pick:
