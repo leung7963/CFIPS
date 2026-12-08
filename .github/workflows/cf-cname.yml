@@ -23,7 +23,7 @@ on:
       paths:
         - 'CF-NAME.py'
         - 'DOMAIN'
-        - '.github/workflows/CF-CNAME.yml'
+        - '.github/workflows/cf-cname.yml'
 
 # 并发控制：避免定时任务与手动任务同时改 DNS
 concurrency:
@@ -56,7 +56,7 @@ jobs:
           TENCENT_SECRET_KEY:  ${{ secrets.TENCENT_SECRET_KEY }}
 
           # ====== 必填（Repository Variables，或手动触发时覆盖）======
-          DOMAIN: ${{ vars.DOMAIN }}
+          DOMAIN: ${{ secrets.DOMAIN }}
 
           # 优先用 workflow_dispatch 输入的 sub_domains，否则用仓库变量
           SUB_DOMAINS: ${{ github.event.inputs.sub_domains != '' && github.event.inputs.sub_domains || vars.SUB_DOMAINS }}
