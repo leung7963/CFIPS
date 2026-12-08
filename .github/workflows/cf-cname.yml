@@ -23,6 +23,7 @@ on:
       paths:
         - 'CF-NAME.py'
         - 'DOMAIN'
+        - '.github/workflows/CF-CNAME.yml'
 
 # 并发控制：避免定时任务与手动任务同时改 DNS
 concurrency:
