@@ -4,10 +4,10 @@ on:
   # 手动触发
   workflow_dispatch:
     inputs:
-      sub_domains:
-        description: '1-1,1-2,2-1,2-2'
-        required: false
-        default: '1-1,1-2,2-1,2-2'
+      #sub_domains:
+        #description: '1-1,1-2,2-1,2-2'
+        #required: false
+        #default: '1-1,1-2,2-1,2-2'
       auto_pick:
         description: '自动从 CF 域名中随机分配（true/false）'
         required: false
@@ -59,7 +59,7 @@ jobs:
           DOMAIN: ${{ secrets.DOMAIN }}
 
           # 优先用 workflow_dispatch 输入的 sub_domains，否则用仓库变量
-          SUB_DOMAINS: ${{ github.event.inputs.sub_domains != '' && github.event.inputs.sub_domains || vars.SUB_DOMAINS }}
+          #SUB_DOMAINS: ${{ github.event.inputs.sub_domains != '' && github.event.inputs.sub_domains || vars.SUB_DOMAINS }}
 
           # ====== 可选（Variables）======
           AUTO_PICK_CF_TARGETS: ${{ github.event.inputs.auto_pick != '' && github.event.inputs.auto_pick || vars.AUTO_PICK_CF_TARGETS || 'true' }}
