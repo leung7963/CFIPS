@@ -1,0 +1,83 @@
+name: Sync Tencent DNSPod CNAME (Cloudflare)
+
+on:
+  # 手动触发
+  workflow_dispatch:
+    inputs:
+      sub_domains:
+        description: '子域名列表（逗号分隔，留空则用仓库变量 SUB_DOMAINS）'
+        required: false
+        default: ''
+      auto_pick:
+        description: '自动从 CF 域名中随机分配（true/false）'
+        required: false
+        default: 'true'
+
+  # 定时执行（UTC 时间），例如每 6 小时一次
+  schedule:
+    - cron: '0 */6 * * *'
+
+  # 推送到 main 时也跑一次（可选）
+  # push:
+  #   branches: [ main ]
+  #   paths:
+  #     - 'scripts/dnspod_cf_cname.py'
+  #     - '.github/workflows/dnspod-cf-cname.yml'
+
+# 并发控制：避免定时任务与手动任务同时改 DNS
+concurrency:
+  group: dnspod-cf-cname
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests
+
+      - name: Run sync script
+        env:
+          # ====== 必填（Secret）======
+          TENCENT_SECRET_ID:   ${{ secrets.TENCENT_SECRET_ID }}
+          TENCENT_SECRET_KEY:  ${{ secrets.TENCENT_SECRET_KEY }}
+
+          # ====== 必填（Repository Variables，或手动触发时覆盖）======
+          DOMAIN: ${{ vars.DOMAIN }}
+
+          # 优先用 workflow_dispatch 输入的 sub_domains，否则用仓库变量
+          SUB_DOMAINS: ${{ github.event.inputs.sub_domains != '' && github.event.inputs.sub_domains || vars.SUB_DOMAINS }}
+
+          # ====== 可选（Variables）======
+          AUTO_PICK_CF_TARGETS: ${{ github.event.inputs.auto_pick != '' && github.event.inputs.auto_pick || vars.AUTO_PICK_CF_TARGETS || 'true' }}
+          MANUAL_CF_TARGETS:    ${{ vars.MANUAL_CF_TARGETS }}
+          EXTERNAL_DOMAINS_URL: ${{ vars.EXTERNAL_DOMAINS_URL || 'https://raw.githubusercontent.com/leung7963/CFIPS/main/DOMAIN' }}
+          DNS_TIMEOUT:          ${{ vars.DNS_TIMEOUT || '5' }}
+
+          # ====== Telegram（Secret，可空）======
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID }}
+
+        run: python CF-CNAME.py
+
+      - name: Upload run log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-log-${{ github.run_id }}
+          path: |
+            *.log
+          if-no-files-found: ignore
+          retention-days: 7
