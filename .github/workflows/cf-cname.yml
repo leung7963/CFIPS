@@ -64,8 +64,8 @@ jobs:
           # ====== 可选（Variables）======
           AUTO_PICK_CF_TARGETS: ${{ github.event.inputs.auto_pick != '' && github.event.inputs.auto_pick || vars.AUTO_PICK_CF_TARGETS || 'true' }}
           MANUAL_CF_TARGETS:    ${{ vars.MANUAL_CF_TARGETS }}
-          EXTERNAL_DOMAINS_URL: ${{ vars.EXTERNAL_DOMAINS_URL || 'https://raw.githubusercontent.com/leung7963/CFIPS/main/DOMAIN' }}
-          DNS_TIMEOUT:          ${{ vars.DNS_TIMEOUT || '5' }}
+          #EXTERNAL_DOMAINS_URL: ${{ vars.EXTERNAL_DOMAINS_URL || 'https://raw.githubusercontent.com/leung7963/CFIPS/main/DOMAIN' }}
+          #DNS_TIMEOUT:          ${{ vars.DNS_TIMEOUT || '5' }}
 
           # ====== Telegram（Secret，可空）======
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
