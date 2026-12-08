@@ -17,12 +17,12 @@ on:
   schedule:
     - cron: '0 * * * *'
 
-  # 推送到 main 时也跑一次（可选）
-  # push:
-  #   branches: [ main ]
-  #   paths:
-  #     - 'scripts/dnspod_cf_cname.py'
-  #     - '.github/workflows/dnspod-cf-cname.yml'
+#  推送到 main 时也跑一次（可选）
+  push:
+      branches: [ main ]
+      paths:
+        - 'CF-NAME.py'
+        - 'DOMAIN'
 
 # 并发控制：避免定时任务与手动任务同时改 DNS
 concurrency:
