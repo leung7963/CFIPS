@@ -7,7 +7,7 @@ on:
       sub_domains:
         description: '1-1,1-2,2-1,2-2'
         required: false
-        default: ''
+        default: '1-1,1-2,2-1,2-2'
       auto_pick:
         description: '自动从 CF 域名中随机分配（true/false）'
         required: false
