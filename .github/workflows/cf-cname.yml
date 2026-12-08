@@ -33,6 +33,9 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write  # 用于启用工作流
     timeout-minutes: 20
 
     steps:
