@@ -1,8 +1,8 @@
 name: CFIPS 整合流程（Senflare-IP 生成 + DNS 推送）
 
 on:
-  schedule:
-    - cron: '0 */1 * * *'
+  #schedule:
+    #- cron: '0 */1 * * *'
   workflow_dispatch:  # 允许手动触发
 
 jobs:
