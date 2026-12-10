@@ -36,7 +36,7 @@ MANUAL_CF_TARGETS = [t.strip() for t in MANUAL_TARGETS_STR.split(",") if t.strip
 
 EXTERNAL_DOMAINS_URL = os.environ.get(
     "EXTERNAL_DOMAINS_URL",
-    "https://github.com/DustinWin/BestCF/releases/download/bestcf/bestcf-domain.txt"
+    "https://raw.githubusercontent.com/leung7963/CFIPS/main/DOMAIN"
 )
 
 DNS_TIMEOUT = int(os.environ.get("DNS_TIMEOUT", "5"))
