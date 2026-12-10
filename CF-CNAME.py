@@ -4,7 +4,7 @@
 """
 将你腾讯云域名下的每个子域名分配两个不重复的全 Cloudflare 域名作为 CNAME
 - 从外部 URL 获取域名列表，检测 A 记录是否全部属于 CF
-- 将可用 CF 域名随机打乱，按顺序为每个子域名分配两个（域名不重复）
+- 按 A 记录数量降序排序（A 记录越多优先级越高，同数量内随机）
 - 先删除子域名所有旧记录，再添加 CNAME
 - 支持 Telegram 通知（报告执行结果）
 """
@@ -232,7 +232,6 @@ def ensure_cname_records(mydomain, sub_domain, cname_targets, secret_id, secret_
 def main():
     # 用于构建通知消息的日志列表
     log_lines = []
-    start_time = time.strftime('%Y-%m-%d %H:%M:%S')
 
     if not TENCENT_SECRET_ID or not TENCENT_SECRET_KEY:
         print("❌ 请设置环境变量 TENCENT_SECRET_ID 和 TENCENT_SECRET_KEY")
@@ -264,9 +263,19 @@ def main():
             status = '✅ CF' if res['is_all_cf'] else ('❌ 解析失败' if res['error'] else '❌ 非CF')
             print(f"  {res['domain']:40s}  {ips_str:30s}  {status}")
 
-    cf_domains = [r['domain'] for r in results if r['is_all_cf']]
-    print(f"\n📊 检测完毕：完全在 CF 上的域名共 {len(cf_domains)} 个")
-    log_lines.append(f"检测到 {len(cf_domains)} 个全 CF 域名")
+    # 只保留完全在 CF 上的域名
+    cf_results = [r for r in results if r['is_all_cf']]
+
+    # 核心改动：A 记录数量越多优先级越高；同数量内随机
+    # 使用 -len(cf_ips) 实现降序，随机数作为次级 key 打散同数量项
+    cf_results.sort(key=lambda r: (-len(r['cf_ips']), random.random()))
+    cf_domains = [r['domain'] for r in cf_results]
+
+    print(f"\n📊 检测完毕：完全在 CF 上的域名共 {len(cf_domains)} 个（按 A 记录数量降序，同数量随机）")
+    log_lines.append(f"检测到 {len(cf_domains)} 个全 CF 域名（A 记录越多优先级越高）")
+    for rank, r in enumerate(cf_results, 1):
+        print(f"  #{rank:02d}  {r['domain']:40s}  A记录数: {len(r['cf_ips'])}")
+        log_lines.append(f"#{rank:02d} {r['domain']} (A记录数={len(r['cf_ips'])})")
 
     if not cf_domains:
         msg = "❌ 没有找到任何 CF 域名，无法设置 CNAME，退出。"
@@ -284,15 +293,16 @@ def main():
             log_lines.append(msg)
             send_telegram("\n".join(log_lines))
             return
-        shuffled = cf_domains.copy()
-        random.shuffle(shuffled)
+
+        # 直接使用已按优先级排序的列表，A 记录多的优先分配
         targets_map = {}
         idx = 0
         for sub in SUB_DOMAINS:
-            targets_map[sub] = shuffled[idx:idx+2]
+            targets_map[sub] = cf_domains[idx:idx + 2]
             idx += 2
-        print(f"\n🎲 已为每个子域名分配不重复的 CF 域名对：")
-        log_lines.append("自动分配结果：")
+
+        print(f"\n🎯 已为每个子域名分配不重复的 CF 域名对（优先级：A 记录数量降序）：")
+        log_lines.append("自动分配结果（A 记录多的优先）：")
         for sub, targets in targets_map.items():
             line = f"  {sub}.{DOMAIN} -> {targets}"
             print(line)
