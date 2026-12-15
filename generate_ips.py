@@ -4,12 +4,14 @@
 CFIPS 优选 IP 采集器（CIDR 扫描版 - 步骤 1/2）
 ================================================
 从 Cloudflare 官方 ips-v4 动态获取 CIDR → 生成 IP → HTTP 403 过滤 → 并发测速 → 输出排序结果。
+同时支持从 zip.cm.edu.kg/all.txt 拉取端口 443 的 IP 并合并到候选池。
 
 用法：
   python generate_ips.py                    # 自动从 cloudflare.com/ips-v4 获取 CIDR
   python generate_ips.py --cidr 104.26.0.0/20   # 自定义单个 CIDR（覆盖自动获取）
   python generate_ips.py --cidr 104.26.0.0/16 162.159.0.0/16   # 多个 CIDR（覆盖自动获取）
   python generate_ips.py --cidr 104.26.0.0/16 --workers 100 --timeout 5
+  python generate_ips.py --no-zip-cm       # 禁用 zip.cm 源
 """
 
 import os
@@ -35,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 # ===== 默认配置 =====
 CLOUDFLARE_IPS_V4_URL = "https://www.cloudflare.com/ips-v4/"
-FALLBACK_CIDRS = ["104.26.0.0/16"]  # 网络异常时的回退段
+FALLBACK_CIDRS = ["104.26.0.0/16"]
 TEST_URL = "https://speed.cloudflare.com"
 HTTP_TIMEOUT = 5
 TCP_TIMEOUT = 3
@@ -48,6 +50,9 @@ BANDWIDTH_TEST_URLS = [
 BANDWIDTH_TEST_SIZE = 5 * 1024 * 1024
 BANDWIDTH_TIMEOUT = 15
 LATENCY_FILTER_PCT = 30
+
+# ===== 新增：zip.cm 源配置 =====
+ZIP_CM_URL = "https://zip.cm.edu.kg/all.txt"
 
 # ===== 会话 =====
 session = requests.Session()
@@ -66,7 +71,6 @@ def fetch_cloudflare_cidrs():
         resp = session.get(CLOUDFLARE_IPS_V4_URL, timeout=10, verify=False)
         resp.raise_for_status()
         cidrs = [line.strip() for line in resp.text.splitlines() if line.strip()]
-        # 基本校验：必须是合法 CIDR
         valid = []
         for c in cidrs:
             try:
@@ -81,6 +85,43 @@ def fetch_cloudflare_cidrs():
         logger.error(f"❌ 获取 Cloudflare CIDR 失败: {e}")
     logger.warning(f"⚠️ 回退到默认 CIDR: {FALLBACK_CIDRS}")
     return FALLBACK_CIDRS
+
+
+# ===== 新增：从 zip.cm 获取 443 端口 IP =====
+def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
+    """
+    从 zip.cm.edu.kg/all.txt 获取端口为 443 的 IP。
+    文件格式：每行 ip:port 或 ip:port#location
+    """
+    ips = []
+    try:
+        resp = session.get(url, timeout=15, verify=False)
+        resp.raise_for_status()
+        for line in resp.text.splitlines():
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            # 格式: ip:port 或 ip:port#location
+            parts = line.split(':')
+            if len(parts) < 2:
+                continue
+            ip_str = parts[0].strip()
+            port_part = parts[1].strip()
+            # 端口可能包含 # 后缀，如 443#NL
+            port = port_part.split('#')[0].strip()
+            if port != '443':
+                continue
+            try:
+                ipaddress.ip_address(ip_str)  # 校验 IPv4/IPv6
+                ips.append(ip_str)
+            except ValueError:
+                logger.warning(f"  ⚠️ 跳过非法 IP: {ip_str}")
+        # 去重
+        ips = list(dict.fromkeys(ips))
+        logger.info(f"✅ 从 {url} 获取到 {len(ips)} 个端口 443 的 IP")
+    except Exception as e:
+        logger.error(f"❌ 获取 {url} 失败: {e}")
+    return ips
 
 
 # ===== IP 生成 =====
@@ -250,7 +291,7 @@ def _save_results(collected, output_dir):
 
 # ===== 主程序 =====
 def main():
-    parser = argparse.ArgumentParser(description="CFIPS CIDR 扫描优选 IP 采集器（自动获取 Cloudflare CIDR）")
+    parser = argparse.ArgumentParser(description="CFIPS CIDR 扫描优选 IP 采集器（自动获取 Cloudflare CIDR + zip.cm 源）")
     parser.add_argument("--cidr", nargs="+", default=None,
                         help="手动指定 CIDR 段（不指定则自动从 cloudflare.com/ips-v4 获取）")
     parser.add_argument("--sample", type=int, default=0, help="从 CIDR 随机抽样 N 个 IP（0=全部）")
@@ -259,6 +300,11 @@ def main():
     parser.add_argument("--skip-bandwidth", action="store_true", help="跳过带宽测试")
     parser.add_argument("--output-dir", default=".", help="输出目录")
     parser.add_argument("--target-count", type=int, default=16, help="目标优选 IP 数量（默认 16）")
+    # ===== 新增：zip.cm 相关参数 =====
+    parser.add_argument("--zip-cm-url", default=ZIP_CM_URL,
+                        help=f"zip.cm IP 列表 URL（默认 {ZIP_CM_URL}）")
+    parser.add_argument("--no-zip-cm", action="store_true",
+                        help="禁用从 zip.cm.edu.kg/all.txt 获取 IP")
     args = parser.parse_args()
 
     start = time.time()
@@ -266,18 +312,27 @@ def main():
     max_workers = args.workers
     http_timeout = args.http_timeout
 
-    # ===== 关键改动：CIDR 来源 =====
+    # ===== CIDR 来源 =====
     if args.cidr:
         cidrs = args.cidr
         logger.info(f"使用手动指定的 {len(cidrs)} 个 CIDR")
     else:
         cidrs = fetch_cloudflare_cidrs()
 
+    # ===== 生成初始 IP 池（CIDR） =====
     all_hosts = []
     for cidr in cidrs:
         net = ipaddress.ip_network(cidr, strict=False)
         all_hosts.extend([str(ip) for ip in net.hosts()])
     all_hosts = list(dict.fromkeys(all_hosts))
+
+    # ===== 新增：合并 zip.cm 的 443 端口 IP =====
+    if not args.no_zip_cm:
+        zip_ips = fetch_ips_from_zip_cm(args.zip_cm_url)
+        if zip_ips:
+            before = len(all_hosts)
+            all_hosts = list(dict.fromkeys(all_hosts + zip_ips))
+            logger.info(f"📥 合并 zip.cm IP 后: {before} → {len(all_hosts)} 个候选 IP")
 
     round_num = 0
     collected = []
@@ -288,6 +343,7 @@ def main():
     print(f"CFIPS CIDR 扫描优选 IP 采集器")
     print(f"CIDR 来源: {'手动指定' if args.cidr else 'Cloudflare 官方 ips-v4'}")
     print(f"CIDR 摘要: {cidr_summary}")
+    print(f"zip.cm 源: {'禁用' if args.no_zip_cm else args.zip_cm_url}")
     print(f"总 IP 数: {len(all_hosts)}")
     print(f"目标: 随机抽取直到获得 {target} 个有延迟+带宽的 IP")
     print("=" * 60)
@@ -296,7 +352,7 @@ def main():
         round_num += 1
         remaining = [ip for ip in all_hosts if ip not in seen_ips]
         if not remaining:
-            logger.error(f"❌ CIDR 中所有 IP 已测试完毕，仍差 {target - len(collected)} 个")
+            logger.error(f"❌ 候选池中所有 IP 已测试完毕，仍差 {target - len(collected)} 个")
             break
 
         batch_size = min(max(target * 3, 50), len(remaining))
