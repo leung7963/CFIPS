@@ -4,7 +4,7 @@
 CFIPS 优选 IP 采集器（CIDR 扫描版 - 步骤 1/2）
 ================================================
 从 Cloudflare 官方 ips-v4 动态获取 CIDR → 生成 IP → HTTP 403 过滤 → 并发测速 → 输出排序结果。
-同时支持从 zip.cm.edu.kg/all.txt 拉取端口 443 的 IP 并合并到候选池。
+同时支持从 zip.cm.edu.kg/all.txt 拉取端口 443 的 IP 并合并到候选池。。
 
 用法：
   python generate_ips.py                    # 自动从 cloudflare.com/ips-v4 获取 CIDR
