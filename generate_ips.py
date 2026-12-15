@@ -3,15 +3,17 @@
 """
 CFIPS 优选 IP 采集器（CIDR 扫描版 - 步骤 1/2）
 ================================================
-从 Cloudflare 官方 ips-v4 动态获取 CIDR → 生成 IP → HTTP 403 过滤 → 并发测速 → 输出排序结果。
-同时支持从 zip.cm.edu.kg/all.txt 拉取端口 443 的 IP 并合并到候选池。。
+从 Cloudflare 官方 ips-v4 动态获取 CIDR → 生成 IP → HTTP 400 过滤（http://ip:443）
+→ 并发测速 → 输出排序结果。
+同时支持从 zip.cm.edu.kg/all.txt 拉取端口 443 的 IP。
+**抽取策略：优先测试 zip.cm 源的 IP，zip 源耗尽后才使用 CIDR 生成的 IP。**
 
 用法：
   python generate_ips.py                    # 自动从 cloudflare.com/ips-v4 获取 CIDR
   python generate_ips.py --cidr 104.26.0.0/20   # 自定义单个 CIDR（覆盖自动获取）
   python generate_ips.py --cidr 104.26.0.0/16 162.159.0.0/16   # 多个 CIDR（覆盖自动获取）
-  python generate_ips.py --cidr 104.26.0.0/16 --workers 100 --timeout 5
-  python generate_ips.py --no-zip-cm       # 禁用 zip.cm 源
+  python generate_ips.py --cidr 104.26.0.0/16 --workers 100 --http-timeout 5
+  python generate_ips.py --no-zip-cm        # 禁用 zip.cm 源，仅用 CIDR
 """
 
 import os
@@ -37,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 # ===== 默认配置 =====
 CLOUDFLARE_IPS_V4_URL = "https://www.cloudflare.com/ips-v4/"
-FALLBACK_CIDRS = ["104.26.0.0/16"]
+FALLBACK_CIDRS = ["104.26.0.0/16"]  # 网络异常时的回退段
 TEST_URL = "https://speed.cloudflare.com"
 HTTP_TIMEOUT = 5
 TCP_TIMEOUT = 3
@@ -51,7 +53,7 @@ BANDWIDTH_TEST_SIZE = 5 * 1024 * 1024
 BANDWIDTH_TIMEOUT = 15
 LATENCY_FILTER_PCT = 30
 
-# ===== 新增：zip.cm 源配置 =====
+# ===== zip.cm 源配置 =====
 ZIP_CM_URL = "https://zip.cm.edu.kg/all.txt"
 
 # ===== 会话 =====
@@ -87,7 +89,7 @@ def fetch_cloudflare_cidrs():
     return FALLBACK_CIDRS
 
 
-# ===== 新增：从 zip.cm 获取 443 端口 IP =====
+# ===== 从 zip.cm 获取 443 端口 IP =====
 def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
     """
     从 zip.cm.edu.kg/all.txt 获取端口为 443 的 IP。
@@ -101,22 +103,19 @@ def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
             line = line.strip()
             if not line or line.startswith('#'):
                 continue
-            # 格式: ip:port 或 ip:port#location
             parts = line.split(':')
             if len(parts) < 2:
                 continue
             ip_str = parts[0].strip()
             port_part = parts[1].strip()
-            # 端口可能包含 # 后缀，如 443#NL
             port = port_part.split('#')[0].strip()
             if port != '443':
                 continue
             try:
-                ipaddress.ip_address(ip_str)  # 校验 IPv4/IPv6
+                ipaddress.ip_address(ip_str)
                 ips.append(ip_str)
             except ValueError:
                 logger.warning(f"  ⚠️ 跳过非法 IP: {ip_str}")
-        # 去重
         ips = list(dict.fromkeys(ips))
         logger.info(f"✅ 从 {url} 获取到 {len(ips)} 个端口 443 的 IP")
     except Exception as e:
@@ -134,34 +133,36 @@ def generate_ips_from_cidr(cidr, sample=0):
     return all_hosts
 
 
-# ===== 阶段 1：HTTP 状态码 403 过滤 =====
-def check_http_403(ip):
-    for scheme in ("https", "http"):
-        try:
-            resp = session.request(
-                "HEAD",
-                f"{scheme}://{ip}/",
-                timeout=HTTP_TIMEOUT,
-                allow_redirects=False,
-                verify=False,
-            )
-            if resp.status_code == 403:
-                return True
-            if resp.status_code in (502, 503, 521, 522, 523, 524, 525, 526):
-                return True
-        except Exception:
-            continue
+# ===== 阶段 1：HTTP 状态码 400 过滤（请求 http://ip:443）=====
+def check_http_400(ip):
+    """
+    Cloudflare 节点的 443 端口是 HTTPS 端口，
+    用 http:// 明文请求访问该端口时，正常会返回 400 Bad Request。
+    以此作为「该 IP 的 443 端口是可用 Cloudflare 节点」的判据。
+    """
+    try:
+        resp = session.request(
+            "HEAD",
+            f"http://{ip}:443/",
+            timeout=HTTP_TIMEOUT,
+            allow_redirects=False,
+            verify=False,
+        )
+        if resp.status_code == 400:
+            return True
+    except Exception:
+        pass
     return False
 
 
-def filter_403_ips(ips, max_workers=MAX_WORKERS):
+def filter_400_ips(ips, max_workers=MAX_WORKERS):
     valid = []
     total = len(ips)
     done = 0
     for i in range(0, total, BATCH_SIZE):
         batch = ips[i:i + BATCH_SIZE]
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = {pool.submit(check_http_403, ip): ip for ip in batch}
+            futures = {pool.submit(check_http_400, ip): ip for ip in batch}
             for f in as_completed(futures):
                 done += 1
                 ip = futures[f]
@@ -171,8 +172,8 @@ def filter_403_ips(ips, max_workers=MAX_WORKERS):
                 except:
                     pass
                 if done % 1000 == 0:
-                    logger.info(f"  HTTP 过滤进度: {done}/{total}（已找到 {len(valid)} 个 403 IP）")
-    logger.info(f"✅ HTTP 403 过滤: {total} → {len(valid)} 个 IP")
+                    logger.info(f"  HTTP 过滤进度: {done}/{total}（已找到 {len(valid)} 个 400 IP）")
+    logger.info(f"✅ HTTP 400 过滤: {total} → {len(valid)} 个 IP")
     return valid
 
 
@@ -289,9 +290,37 @@ def _save_results(collected, output_dir):
             f.write(f"{ip}\n")
 
 
+# ===== 优先级抽取：优先 zip 源，不足补 CIDR =====
+def pick_priority_batch(zip_pool, cidr_pool, seen_ips, batch_size):
+    """
+    优先从 zip 池抽取（未被测试过），不足 batch_size 时从 cidr 池补齐。
+    返回 (batch_ips, from_zip_count, from_cidr_count)
+    """
+    batch = []
+    zip_rem = [ip for ip in zip_pool if ip not in seen_ips]
+    cidr_rem = [ip for ip in cidr_pool if ip not in seen_ips]
+
+    zip_take = 0
+    cidr_take = 0
+
+    if zip_rem:
+        zip_take = min(batch_size, len(zip_rem))
+        batch.extend(random.sample(zip_rem, zip_take))
+
+    if len(batch) < batch_size and cidr_rem:
+        # 去掉与 zip 已抽取冲突（理论上 zip_pool/cidr_pool 已去重，这里保险）
+        taken = set(batch)
+        cidr_rem = [ip for ip in cidr_rem if ip not in taken]
+        if cidr_rem:
+            cidr_take = min(batch_size - len(batch), len(cidr_rem))
+            batch.extend(random.sample(cidr_rem, cidr_take))
+
+    return batch, zip_take, cidr_take
+
+
 # ===== 主程序 =====
 def main():
-    parser = argparse.ArgumentParser(description="CFIPS CIDR 扫描优选 IP 采集器（自动获取 Cloudflare CIDR + zip.cm 源）")
+    parser = argparse.ArgumentParser(description="CFIPS CIDR 扫描优选 IP 采集器（优先 zip.cm 源）")
     parser.add_argument("--cidr", nargs="+", default=None,
                         help="手动指定 CIDR 段（不指定则自动从 cloudflare.com/ips-v4 获取）")
     parser.add_argument("--sample", type=int, default=0, help="从 CIDR 随机抽样 N 个 IP（0=全部）")
@@ -300,7 +329,6 @@ def main():
     parser.add_argument("--skip-bandwidth", action="store_true", help="跳过带宽测试")
     parser.add_argument("--output-dir", default=".", help="输出目录")
     parser.add_argument("--target-count", type=int, default=16, help="目标优选 IP 数量（默认 16）")
-    # ===== 新增：zip.cm 相关参数 =====
     parser.add_argument("--zip-cm-url", default=ZIP_CM_URL,
                         help=f"zip.cm IP 列表 URL（默认 {ZIP_CM_URL}）")
     parser.add_argument("--no-zip-cm", action="store_true",
@@ -319,55 +347,78 @@ def main():
     else:
         cidrs = fetch_cloudflare_cidrs()
 
-    # ===== 生成初始 IP 池（CIDR） =====
-    all_hosts = []
+    # ===== 生成 CIDR IP 池 =====
+    cidr_pool = []
     for cidr in cidrs:
         net = ipaddress.ip_network(cidr, strict=False)
-        all_hosts.extend([str(ip) for ip in net.hosts()])
-    all_hosts = list(dict.fromkeys(all_hosts))
+        cidr_pool.extend([str(ip) for ip in net.hosts()])
+    cidr_pool = list(dict.fromkeys(cidr_pool))
 
-    # ===== 新增：合并 zip.cm 的 443 端口 IP =====
+    # ===== 获取 zip.cm 443 端口 IP 池 =====
+    zip_pool = []
     if not args.no_zip_cm:
-        zip_ips = fetch_ips_from_zip_cm(args.zip_cm_url)
-        if zip_ips:
-            before = len(all_hosts)
-            all_hosts = list(dict.fromkeys(all_hosts + zip_ips))
-            logger.info(f"📥 合并 zip.cm IP 后: {before} → {len(all_hosts)} 个候选 IP")
+        zip_pool = fetch_ips_from_zip_cm(args.zip_cm_url)
+
+    # ===== 去重：zip 池中已存在的 IP 从 cidr 池剔除（避免重复测试）=====
+    zip_set = set(zip_pool)
+    cidr_pool = [ip for ip in cidr_pool if ip not in zip_set]
+
+    total_candidates = len(zip_pool) + len(cidr_pool)
 
     round_num = 0
     collected = []
     seen_ips = set()
+    zip_tested = 0
+    cidr_tested = 0
 
     cidr_summary = " + ".join(cidrs[:5]) + (f" ... 共 {len(cidrs)} 个" if len(cidrs) > 5 else "")
     print("=" * 60)
-    print(f"CFIPS CIDR 扫描优选 IP 采集器")
+    print(f"CFIPS CIDR 扫描优选 IP 采集器（优先 zip 源）")
     print(f"CIDR 来源: {'手动指定' if args.cidr else 'Cloudflare 官方 ips-v4'}")
     print(f"CIDR 摘要: {cidr_summary}")
     print(f"zip.cm 源: {'禁用' if args.no_zip_cm else args.zip_cm_url}")
-    print(f"总 IP 数: {len(all_hosts)}")
+    print(f"zip 池: {len(zip_pool)} 个 | CIDR 池: {len(cidr_pool)} 个 | 总候选: {total_candidates}")
+    print(f"抽取策略: 先测试 zip 池，耗尽后再使用 CIDR 池")
     print(f"目标: 随机抽取直到获得 {target} 个有延迟+带宽的 IP")
     print("=" * 60)
 
     while len(collected) < target:
         round_num += 1
-        remaining = [ip for ip in all_hosts if ip not in seen_ips]
-        if not remaining:
+
+        zip_rem_count = len([ip for ip in zip_pool if ip not in seen_ips])
+        cidr_rem_count = len([ip for ip in cidr_pool if ip not in seen_ips])
+        total_rem = zip_rem_count + cidr_rem_count
+
+        if total_rem == 0:
             logger.error(f"❌ 候选池中所有 IP 已测试完毕，仍差 {target - len(collected)} 个")
             break
 
-        batch_size = min(max(target * 3, 50), len(remaining))
-        batch_ips = random.sample(remaining, batch_size)
-        seen_ips.update(batch_ips)
-        logger.info(f"\n🔄 第 {round_num} 轮：随机抽取 {len(batch_ips)} 个 IP（累计收集 {len(collected)}/{target}）")
+        batch_size = min(max(target * 3, 50), total_rem)
+        batch_ips, from_zip, from_cidr = pick_priority_batch(
+            zip_pool, cidr_pool, seen_ips, batch_size
+        )
+        if not batch_ips:
+            logger.error(f"❌ 无法抽取更多 IP，仍差 {target - len(collected)} 个")
+            break
 
-        logger.info(f"  🌐 HTTP 403 过滤...")
-        ips_403 = filter_403_ips(batch_ips, max_workers)
-        if not ips_403:
-            logger.info(f"  ⏭️ 本轮无 403 IP，继续下一轮")
+        seen_ips.update(batch_ips)
+        zip_tested += from_zip
+        cidr_tested += from_cidr
+
+        logger.info(
+            f"\n🔄 第 {round_num} 轮：抽取 {len(batch_ips)} 个 IP "
+            f"(zip {from_zip} / cidr {from_cidr})，"
+            f"剩余 zip={zip_rem_count - from_zip}，累计收集 {len(collected)}/{target}"
+        )
+
+        logger.info(f"  🌐 HTTP 400 过滤（http://ip:443）...")
+        ips_400 = filter_400_ips(batch_ips, max_workers)
+        if not ips_400:
+            logger.info(f"  ⏭️ 本轮无 400 IP，继续下一轮")
             continue
 
         logger.info(f"  🔍 TCP 测试...")
-        tcp_ok = test_tcp_batch(ips_403, max_workers)
+        tcp_ok = test_tcp_batch(ips_400, max_workers)
         if not tcp_ok:
             logger.info(f"  ⏭️ 本轮无 TCP 可用 IP，继续下一轮")
             continue
@@ -389,6 +440,7 @@ def main():
                 else:
                     logger.info(f"    ⚠️ {ip} 延迟={delay}ms 带宽=0Mbps（跳过）")
 
+        # 去重
         seen_final = set()
         deduped = []
         for item in collected:
@@ -407,7 +459,8 @@ def main():
     elapsed = round(time.time() - start, 1)
     print(f"\n{'='*60}")
     print(f"✅ 完成！共 {len(collected)} 个优选 IP，耗时 {elapsed}s")
-    print(f"  测试轮次: {round_num} | 累计测试: {len(seen_ips)} 个 IP")
+    print(f"  测试轮次: {round_num} | 累计测试: {len(seen_ips)} 个 IP"
+          f"（zip {zip_tested} / cidr {cidr_tested}）")
     print(f"📄 输出文件: generated_ips.txt, IPlist.txt, IPlist-Pro.txt, Ranking.txt")
     print(f"{'='*60}")
 
