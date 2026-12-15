@@ -14,8 +14,8 @@ on:
         default: 'true'
 
   # 定时执行（UTC 时间），例如每 6 小时一次
-  schedule:
-    - cron: '0 * * * *'
+  #schedule:
+    #- cron: '0 * * * *'
 
 #  推送到 main 时也跑一次（可选）
   push:
