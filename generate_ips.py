@@ -56,7 +56,7 @@ LATENCY_FILTER_PCT = 30
 
 # ===== zip.cm 源配置 =====
 ZIP_CM_URL = "https://zip.cm.edu.kg/all.txt"
-PREFERRED_REGIONS = {"HK", "JP", "SG"}  # zip 源优先地区
+PREFERRED_REGIONS = {"HK", "JP", "SG", "KR", "TW"}  # zip 源优先地区
 
 # ===== 会话 =====
 session = requests.Session()
