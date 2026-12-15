@@ -6,7 +6,8 @@ CFIPS 优选 IP 采集器（CIDR 扫描版 - 步骤 1/2）
 从 Cloudflare 官方 ips-v4 动态获取 CIDR → 生成 IP → HTTP 400 过滤（http://ip:443）
 → 并发测速 → 输出排序结果。
 同时支持从 zip.cm.edu.kg/all.txt 拉取端口 443 的 IP。
-**抽取策略：优先测试 zip.cm 源的 IP，zip 源耗尽后才使用 CIDR 生成的 IP。**
+
+抽取优先级：zip 源 HK/JP/SG 地区 → zip 源其他地区 → CIDR 池。
 
 用法：
   python generate_ips.py                    # 自动从 cloudflare.com/ips-v4 获取 CIDR
@@ -55,6 +56,7 @@ LATENCY_FILTER_PCT = 30
 
 # ===== zip.cm 源配置 =====
 ZIP_CM_URL = "https://zip.cm.edu.kg/all.txt"
+PREFERRED_REGIONS = {"HK", "JP", "SG"}  # zip 源优先地区
 
 # ===== 会话 =====
 session = requests.Session()
@@ -89,13 +91,38 @@ def fetch_cloudflare_cidrs():
     return FALLBACK_CIDRS
 
 
-# ===== 从 zip.cm 获取 443 端口 IP =====
+# ===== 地区判断：HK / JP / SG 优先 =====
+def is_preferred_region(location):
+    """
+    判断 location 是否属于优先地区（HK/JP/SG）。
+    兼容以下写法：HK / hk / HK-01 / JP Tokyo / SG/Singapore / HKG / JPN / SGP
+    """
+    if not location:
+        return False
+    loc = location.strip().upper()
+    if loc in PREFERRED_REGIONS:
+        return True
+    # 取首段 token：按 - _ / 空格 切分
+    head = loc.replace('-', ' ').replace('_', ' ').replace('/', ' ').split(' ', 1)[0]
+    if head in PREFERRED_REGIONS:
+        return True
+    # 三字母 ISO 变体
+    if head in {"HKG", "JPN", "SGP"}:
+        return True
+    return False
+
+
+# ===== 从 zip.cm 获取 443 端口 IP（分离优先地区与其它地区）=====
 def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
     """
     从 zip.cm.edu.kg/all.txt 获取端口为 443 的 IP。
     文件格式：每行 ip:port 或 ip:port#location
+    返回：(preferred_ips, other_ips)
+      - preferred_ips: location 属于 HK/JP/SG 的 IP
+      - other_ips:     其它地区 IP
     """
-    ips = []
+    preferred = []
+    others = []
     try:
         resp = session.get(url, timeout=15, verify=False)
         resp.raise_for_status()
@@ -108,19 +135,36 @@ def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
                 continue
             ip_str = parts[0].strip()
             port_part = parts[1].strip()
-            port = port_part.split('#')[0].strip()
-            if port != '443':
+            # port 段可能为 "443" 或 "443#NL" 或 "443#JP Tokyo"
+            if '#' in port_part:
+                port_val, location = port_part.split('#', 1)
+            else:
+                port_val, location = port_part, ""
+            if port_val.strip() != '443':
                 continue
             try:
                 ipaddress.ip_address(ip_str)
-                ips.append(ip_str)
             except ValueError:
                 logger.warning(f"  ⚠️ 跳过非法 IP: {ip_str}")
-        ips = list(dict.fromkeys(ips))
-        logger.info(f"✅ 从 {url} 获取到 {len(ips)} 个端口 443 的 IP")
+                continue
+            if is_preferred_region(location):
+                preferred.append(ip_str)
+            else:
+                others.append(ip_str)
+        # 去重
+        preferred = list(dict.fromkeys(preferred))
+        others = list(dict.fromkeys(others))
+        # 从 others 剔除与 preferred 重复的
+        pref_set = set(preferred)
+        others = [ip for ip in others if ip not in pref_set]
+
+        logger.info(
+            f"✅ 从 {url} 获取到 {len(preferred) + len(others)} 个端口 443 的 IP "
+            f"(HK/JP/SG 优先: {len(preferred)} | 其它: {len(others)})"
+        )
     except Exception as e:
         logger.error(f"❌ 获取 {url} 失败: {e}")
-    return ips
+    return preferred, others
 
 
 # ===== IP 生成 =====
@@ -290,37 +334,37 @@ def _save_results(collected, output_dir):
             f.write(f"{ip}\n")
 
 
-# ===== 优先级抽取：优先 zip 源，不足补 CIDR =====
-def pick_priority_batch(zip_pool, cidr_pool, seen_ips, batch_size):
+# ===== 三级优先级抽取：zip[HK/JP/SG] → zip[其它] → cidr =====
+def pick_priority_batch(zip_pref_pool, zip_other_pool, cidr_pool, seen_ips, batch_size):
     """
-    优先从 zip 池抽取（未被测试过），不足 batch_size 时从 cidr 池补齐。
-    返回 (batch_ips, from_zip_count, from_cidr_count)
+    按三级优先级抽取：先 zip 优先地区 → 再 zip 其它地区 → 最后 cidr。
+    返回 (batch_ips, from_pref, from_zip_other, from_cidr)
     """
     batch = []
-    zip_rem = [ip for ip in zip_pool if ip not in seen_ips]
-    cidr_rem = [ip for ip in cidr_pool if ip not in seen_ips]
+    taken = set()
 
-    zip_take = 0
-    cidr_take = 0
+    def take(pool):
+        rem = [ip for ip in pool if ip not in seen_ips and ip not in taken]
+        if not rem:
+            return 0
+        n = min(batch_size - len(batch), len(rem))
+        if n <= 0:
+            return 0
+        picked = random.sample(rem, n)
+        batch.extend(picked)
+        taken.update(picked)
+        return n
 
-    if zip_rem:
-        zip_take = min(batch_size, len(zip_rem))
-        batch.extend(random.sample(zip_rem, zip_take))
+    n_pref = take(zip_pref_pool)
+    n_other = take(zip_other_pool)
+    n_cidr = take(cidr_pool)
 
-    if len(batch) < batch_size and cidr_rem:
-        # 去掉与 zip 已抽取冲突（理论上 zip_pool/cidr_pool 已去重，这里保险）
-        taken = set(batch)
-        cidr_rem = [ip for ip in cidr_rem if ip not in taken]
-        if cidr_rem:
-            cidr_take = min(batch_size - len(batch), len(cidr_rem))
-            batch.extend(random.sample(cidr_rem, cidr_take))
-
-    return batch, zip_take, cidr_take
+    return batch, n_pref, n_other, n_cidr
 
 
 # ===== 主程序 =====
 def main():
-    parser = argparse.ArgumentParser(description="CFIPS CIDR 扫描优选 IP 采集器（优先 zip.cm 源）")
+    parser = argparse.ArgumentParser(description="CFIPS CIDR 扫描优选 IP 采集器（zip HK/JP/SG 优先）")
     parser.add_argument("--cidr", nargs="+", default=None,
                         help="手动指定 CIDR 段（不指定则自动从 cloudflare.com/ips-v4 获取）")
     parser.add_argument("--sample", type=int, default=0, help="从 CIDR 随机抽样 N 个 IP（0=全部）")
@@ -328,7 +372,7 @@ def main():
     parser.add_argument("--http-timeout", type=float, default=HTTP_TIMEOUT, help=f"HTTP 超时秒数（默认 {HTTP_TIMEOUT}）")
     parser.add_argument("--skip-bandwidth", action="store_true", help="跳过带宽测试")
     parser.add_argument("--output-dir", default=".", help="输出目录")
-    parser.add_argument("--target-count", type=int, default=50, help="目标优选 IP 数量（默认 16）")
+    parser.add_argument("--target-count", type=int, default=16, help="目标优选 IP 数量（默认 16）")
     parser.add_argument("--zip-cm-url", default=ZIP_CM_URL,
                         help=f"zip.cm IP 列表 URL（默认 {ZIP_CM_URL}）")
     parser.add_argument("--no-zip-cm", action="store_true",
@@ -354,61 +398,64 @@ def main():
         cidr_pool.extend([str(ip) for ip in net.hosts()])
     cidr_pool = list(dict.fromkeys(cidr_pool))
 
-    # ===== 获取 zip.cm 443 端口 IP 池 =====
-    zip_pool = []
+    # ===== 获取 zip.cm 443 端口 IP 池（优先/其它 分离）=====
+    zip_pref_pool = []
+    zip_other_pool = []
     if not args.no_zip_cm:
-        zip_pool = fetch_ips_from_zip_cm(args.zip_cm_url)
+        zip_pref_pool, zip_other_pool = fetch_ips_from_zip_cm(args.zip_cm_url)
 
-    # ===== 去重：zip 池中已存在的 IP 从 cidr 池剔除（避免重复测试）=====
-    zip_set = set(zip_pool)
+    # ===== 去重：zip 池中的 IP 从 CIDR 池剔除 =====
+    zip_set = set(zip_pref_pool) | set(zip_other_pool)
     cidr_pool = [ip for ip in cidr_pool if ip not in zip_set]
 
-    total_candidates = len(zip_pool) + len(cidr_pool)
+    total_candidates = len(zip_pref_pool) + len(zip_other_pool) + len(cidr_pool)
 
     round_num = 0
     collected = []
     seen_ips = set()
-    zip_tested = 0
-    cidr_tested = 0
+    cnt_pref = cnt_other = cnt_cidr = 0
 
     cidr_summary = " + ".join(cidrs[:5]) + (f" ... 共 {len(cidrs)} 个" if len(cidrs) > 5 else "")
     print("=" * 60)
-    print(f"CFIPS CIDR 扫描优选 IP 采集器（优先 zip 源）")
+    print(f"CFIPS CIDR 扫描优选 IP 采集器（zip HK/JP/SG 优先）")
     print(f"CIDR 来源: {'手动指定' if args.cidr else 'Cloudflare 官方 ips-v4'}")
     print(f"CIDR 摘要: {cidr_summary}")
     print(f"zip.cm 源: {'禁用' if args.no_zip_cm else args.zip_cm_url}")
-    print(f"zip 池: {len(zip_pool)} 个 | CIDR 池: {len(cidr_pool)} 个 | 总候选: {total_candidates}")
-    print(f"抽取策略: 先测试 zip 池，耗尽后再使用 CIDR 池")
+    print(f"zip 池: HK/JP/SG={len(zip_pref_pool)} | 其它={len(zip_other_pool)} | CIDR={len(cidr_pool)}")
+    print(f"抽取策略: zip[HK/JP/SG] → zip[其它] → CIDR")
+    print(f"总候选: {total_candidates}")
     print(f"目标: 随机抽取直到获得 {target} 个有延迟+带宽的 IP")
     print("=" * 60)
 
     while len(collected) < target:
         round_num += 1
 
-        zip_rem_count = len([ip for ip in zip_pool if ip not in seen_ips])
-        cidr_rem_count = len([ip for ip in cidr_pool if ip not in seen_ips])
-        total_rem = zip_rem_count + cidr_rem_count
+        pref_rem = len([ip for ip in zip_pref_pool if ip not in seen_ips])
+        other_rem = len([ip for ip in zip_other_pool if ip not in seen_ips])
+        cidr_rem = len([ip for ip in cidr_pool if ip not in seen_ips])
+        total_rem = pref_rem + other_rem + cidr_rem
 
         if total_rem == 0:
             logger.error(f"❌ 候选池中所有 IP 已测试完毕，仍差 {target - len(collected)} 个")
             break
 
         batch_size = min(max(target * 3, 50), total_rem)
-        batch_ips, from_zip, from_cidr = pick_priority_batch(
-            zip_pool, cidr_pool, seen_ips, batch_size
+        batch_ips, from_pref, from_other, from_cidr = pick_priority_batch(
+            zip_pref_pool, zip_other_pool, cidr_pool, seen_ips, batch_size
         )
         if not batch_ips:
             logger.error(f"❌ 无法抽取更多 IP，仍差 {target - len(collected)} 个")
             break
 
         seen_ips.update(batch_ips)
-        zip_tested += from_zip
-        cidr_tested += from_cidr
+        cnt_pref += from_pref
+        cnt_other += from_other
+        cnt_cidr += from_cidr
 
         logger.info(
             f"\n🔄 第 {round_num} 轮：抽取 {len(batch_ips)} 个 IP "
-            f"(zip {from_zip} / cidr {from_cidr})，"
-            f"剩余 zip={zip_rem_count - from_zip}，累计收集 {len(collected)}/{target}"
+            f"(HK/JP/SG {from_pref} / zip其它 {from_other} / cidr {from_cidr})，"
+            f"剩余 HK/JP/SG={pref_rem - from_pref}，累计收集 {len(collected)}/{target}"
         )
 
         logger.info(f"  🌐 HTTP 400 过滤（http://ip:443）...")
@@ -440,7 +487,6 @@ def main():
                 else:
                     logger.info(f"    ⚠️ {ip} 延迟={delay}ms 带宽=0Mbps（跳过）")
 
-        # 去重
         seen_final = set()
         deduped = []
         for item in collected:
@@ -460,7 +506,7 @@ def main():
     print(f"\n{'='*60}")
     print(f"✅ 完成！共 {len(collected)} 个优选 IP，耗时 {elapsed}s")
     print(f"  测试轮次: {round_num} | 累计测试: {len(seen_ips)} 个 IP"
-          f"（zip {zip_tested} / cidr {cidr_tested}）")
+          f"（HK/JP/SG {cnt_pref} / zip其它 {cnt_other} / cidr {cnt_cidr}）")
     print(f"📄 输出文件: generated_ips.txt, IPlist.txt, IPlist-Pro.txt, Ranking.txt")
     print(f"{'='*60}")
 
