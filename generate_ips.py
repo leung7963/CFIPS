@@ -56,7 +56,8 @@ LATENCY_FILTER_PCT = 30
 
 # ===== zip.cm 源配置 =====
 ZIP_CM_URL = "https://raw.githubusercontent.com/YiMing918/ym-cfip/main/data/relay.txt"
-PREFERRED_REGIONS = {"HK", "JP", "SG"}  # zip 源优先地区
+# 优先地区关键词（location 中任意位置包含其中之一即视为优先地区）
+PREFERRED_KEYWORDS = ("HK", "HKG", "JP", "JPN", "SG", "SGP", "KR", "TW", "SINGAPORE")
 
 # ===== 会话 =====
 session = requests.Session()
@@ -91,25 +92,17 @@ def fetch_cloudflare_cidrs():
     return FALLBACK_CIDRS
 
 
-# ===== 地区判断：HK / JP / SG 优先 =====
+# ===== 地区判断：HK / JP / SG 优先（包含匹配，宽松） =====
 def is_preferred_region(location):
     """
-    判断 location 是否属于优先地区（HK/JP/SG）。
-    兼容以下写法：HK / hk / HK-01 / JP Tokyo / SG/Singapore / HKG / JPN / SGP
+    只要 location 字符串中任意位置包含 HK/JP/SG（或其常见变体）即视为优先地区。
+    兼容写法：
+      HK56 [Emilia中转] / HK-01 / hk / [HK中转] / HKG / JP Tokyo / SG/Singapore / Singapore ...
     """
     if not location:
         return False
-    loc = location.strip().upper()
-    if loc in PREFERRED_REGIONS:
-        return True
-    # 取首段 token：按 - _ / 空格 切分
-    head = loc.replace('-', ' ').replace('_', ' ').replace('/', ' ').split(' ', 1)[0]
-    if head in PREFERRED_REGIONS:
-        return True
-    # 三字母 ISO 变体
-    if head in {"HKG", "JPN", "SGP"}:
-        return True
-    return False
+    loc = location.upper()
+    return any(k in loc for k in PREFERRED_KEYWORDS)
 
 
 # ===== 从 zip.cm 获取 443 端口 IP（分离优先地区与其它地区）=====
@@ -130,27 +123,32 @@ def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
             line = line.strip()
             if not line or line.startswith('#'):
                 continue
-            parts = line.split(':')
-            if len(parts) < 2:
+            if ':' not in line:
                 continue
-            ip_str = parts[0].strip()
-            port_part = parts[1].strip()
-            # port 段可能为 "443" 或 "443#NL" 或 "443#JP Tokyo"
-            if '#' in port_part:
-                port_val, location = port_part.split('#', 1)
+
+            # 只按第一个冒号切：左边 IP，右边 port#location
+            ip_str, rest = line.split(':', 1)
+            ip_str = ip_str.strip()
+
+            if '#' in rest:
+                port_val, location = rest.split('#', 1)
             else:
-                port_val, location = port_part, ""
+                port_val, location = rest, ""
+
             if port_val.strip() != '443':
                 continue
+
             try:
                 ipaddress.ip_address(ip_str)
             except ValueError:
                 logger.warning(f"  ⚠️ 跳过非法 IP: {ip_str}")
                 continue
+
             if is_preferred_region(location):
                 preferred.append(ip_str)
             else:
                 others.append(ip_str)
+
         # 去重
         preferred = list(dict.fromkeys(preferred))
         others = list(dict.fromkeys(others))
