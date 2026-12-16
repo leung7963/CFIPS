@@ -53,7 +53,7 @@ ZIP_CM_URL = (
     "https://raw.githubusercontent.com/djbadboy-56959566-qq-com/"
     "Senflare-Proxy-Test-djkyc/main2/Senflare-Proxy.txt"
 )
-PREFERRED_REGIONS = {"HK"}  # 优先地区
+PREFERRED_REGIONS = {"HK", "JP", "SG"}
 
 # ===== 会话 =====
 session = requests.Session()
@@ -89,10 +89,6 @@ def fetch_cloudflare_cidrs():
 
 # ===== 地区判断：HK / JP / SG 优先 =====
 def is_preferred_region(location):
-    """
-    判断 location 是否属于 HK/JP/SG。
-    兼容写法：HK / hk / HK-01 / JP Tokyo / SG/Singapore / HKG / JPN / SGP
-    """
     if not location:
         return False
     loc = location.strip().upper()
@@ -106,16 +102,9 @@ def is_preferred_region(location):
     return False
 
 
-# ===== 从 Senflare 源获取 443 端口 IP（分离优先/其它地区）=====
+# ===== 从 Senflare 源获取 443 端口 IP =====
 def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
-    """
-    适配 Senflare-Proxy.txt 格式：
-      - IP:端口#地区码   → 如 132.226.157.11:443#US
-      - 纯 IP（默认 443） → 如 132.226.157.11
-    返回：(preferred_ips, other_ips)
-    """
-    preferred = []
-    others = []
+    preferred, others = [], []
     try:
         resp = session.get(url, timeout=20, verify=False)
         resp.raise_for_status()
@@ -123,43 +112,31 @@ def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
             line = line.strip()
             if not line or line.startswith('#'):
                 continue
-
-            # 分离 IP:端口 与 地区码
             if '#' in line:
                 addr_part, location = line.split('#', 1)
             else:
                 addr_part, location = line, ""
-
-            # 解析 IP 与端口
             if ':' in addr_part:
                 ip_str, port_str = addr_part.rsplit(':', 1)
                 port_str = port_str.strip()
             else:
-                ip_str = addr_part.strip()
-                port_str = "443"  # 纯 IP 默认 443
-
-            # 只保留 443 端口
+                ip_str, port_str = addr_part.strip(), "443"
             if port_str != '443':
                 continue
-
-            # 校验 IP
             try:
                 ipaddress.ip_address(ip_str.strip())
             except ValueError:
                 logger.warning(f"  ⚠️ 跳过非法 IP: {ip_str}")
                 continue
-
             ip_clean = ip_str.strip()
             if is_preferred_region(location):
                 preferred.append(ip_clean)
             else:
                 others.append(ip_clean)
-
         preferred = list(dict.fromkeys(preferred))
         others = list(dict.fromkeys(others))
         pref_set = set(preferred)
         others = [ip for ip in others if ip not in pref_set]
-
         logger.info(
             f"✅ 从 {url} 获取到 {len(preferred) + len(others)} 个端口 443 的 IP "
             f"(HK/JP/SG 优先: {len(preferred)} | 其它: {len(others)})"
@@ -258,7 +235,6 @@ def test_bandwidth(ip):
     for url in urls:
         for _ in range(3):
             try:
-                start = time.time()
                 resp = session.get(url, timeout=BANDWIDTH_TIMEOUT, stream=True, verify=False)
                 if resp.status_code == 200:
                     data_size, dl_start = 0, time.time()
@@ -337,17 +313,15 @@ def pick_priority_batch(zip_pref_pool, zip_other_pool, cidr_pool, seen_ips, batc
 # ===== 主程序 =====
 def main():
     parser = argparse.ArgumentParser(description="CFIPS CIDR 扫描优选 IP 采集器（Senflare HK/JP/SG 优先）")
-    parser.add_argument("--cidr", nargs="+", default=None, help="手动指定 CIDR 段")
-    parser.add_argument("--sample", type=int, default=0, help="从 CIDR 随机抽样 N 个 IP")
+    parser.add_argument("--cidr", nargs="+", default=None)
+    parser.add_argument("--sample", type=int, default=0)
     parser.add_argument("--workers", type=int, default=MAX_WORKERS)
     parser.add_argument("--http-timeout", type=float, default=HTTP_TIMEOUT)
     parser.add_argument("--skip-bandwidth", action="store_true")
     parser.add_argument("--output-dir", default=".")
     parser.add_argument("--target-count", type=int, default=16)
-    parser.add_argument("--zip-cm-url", default=ZIP_CM_URL,
-                        help=f"Senflare IP 列表 URL（默认 {ZIP_CM_URL}）")
-    parser.add_argument("--no-zip-cm", action="store_true",
-                        help="禁用 Senflare 源，仅用 CIDR")
+    parser.add_argument("--zip-cm-url", default=ZIP_CM_URL)
+    parser.add_argument("--no-zip-cm", action="store_true")
     args = parser.parse_args()
 
     start = time.time()
@@ -415,23 +389,39 @@ def main():
             f"剩余 HK/JP/SG={pref_rem - from_pref}，累计 {len(collected)}/{target}"
         )
 
+        # ===== 阶段 1：HTTP 400 过滤 =====
+        logger.info(f"  🌐 HTTP 400 过滤（http://ip:443）...")
         ips_400 = filter_400_ips(batch_ips, max_workers)
         if not ips_400:
+            logger.info(f"  ⏭️ 本轮无 400 IP，继续下一轮")
             continue
 
+        # ===== 阶段 2：TCP 测试 =====
+        logger.info(f"  🔍 TCP 测试...")
         tcp_ok = test_tcp_batch(ips_400, max_workers)
         if not tcp_ok:
+            logger.info(f"  ⏭️ 本轮无 TCP 可用 IP，继续下一轮")
             continue
 
+        # ===== 阶段 3：延迟筛选 =====
         latency_top = latency_filter(tcp_ok, LATENCY_FILTER_PCT)
+        logger.info(f"  🔍 延迟前 {LATENCY_FILTER_PCT}%：{len(latency_top)} 个 IP")
 
+        # ===== 阶段 4：带宽测速 =====
         if args.skip_bandwidth:
             for ip, delay in latency_top:
                 collected.append((ip, delay, 0, calculate_score(delay, 0)))
+                logger.info(f"    ✅ {ip} 延迟={delay}ms（跳过带宽测试）")
         else:
-            for ip, delay in latency_top:
+            logger.info(f"  ⚡ 带宽测试（{len(latency_top)} 个 IP）...")
+            for idx, (ip, delay) in enumerate(latency_top, 1):
                 bw = test_bandwidth(ip)
-                collected.append((ip, delay, bw, calculate_score(delay, bw)))
+                score = calculate_score(delay, bw)
+                collected.append((ip, delay, bw, score))
+                if bw > 0:
+                    logger.info(f"    ✅ [{idx}/{len(latency_top)}] {ip} 延迟={delay}ms 带宽={bw:.2f}Mbps 评分={score}")
+                else:
+                    logger.info(f"    ⚠️ [{idx}/{len(latency_top)}] {ip} 延迟={delay}ms 带宽=0Mbps（跳过）")
 
         seen_final, deduped = set(), []
         for item in collected:
