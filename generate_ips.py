@@ -53,7 +53,7 @@ ZIP_CM_URL = (
     "https://raw.githubusercontent.com/djbadboy-56959566-qq-com/"
     "Senflare-Proxy-Test-djkyc/main2/Senflare-Proxy.txt"
 )
-PREFERRED_REGIONS = {"HK", "JP", "SG"}
+PREFERRED_REGIONS = {"HK", "JP", "SG", "KR", "TW"}
 
 # ===== 会话 =====
 session = requests.Session()
