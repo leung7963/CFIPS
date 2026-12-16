@@ -3,24 +3,18 @@
 """
 CFIPS 优选 IP 采集器（CIDR 扫描版 - 步骤 1/2）
 ================================================
-抽取优先级：Senflare 源 HK/JP/SG → Senflare 源其它 → CIDR 池。
-阶段1：ASN 黑名单过滤 + CF 反代验证（多信号 + EIV 检测）
-→ 阶段2：TCP → 阶段3：延迟 → 阶段4：带宽
-采集完成后自动查询 IP 地理位置。
+抽取优先级：Senflare 源 HK/JP/SG 地区 → Senflare 源其它地区 → CIDR 池。
 
+Senflare 源格式：每行 IP:端口#地区码（兼容纯 IP 默认 443、emoji 国旗标签）。
 用法：
   python generate_ips.py                    # 自动从 cloudflare.com/ips-v4 获取 CIDR
-  python generate_ips.py --cidr 104.26.0.0/20
-  python generate_ips.py --no-zip-cm
-  python generate_ips.py --no-cf-verify     # 跳过 CF 多信号验证
-  python generate_ips.py --no-region        # 跳过地区查询
-  python generate_ips.py --no-asn-filter    # 禁用 ASN 黑名单过滤
+  python generate_ips.py --cidr 104.26.0.0/20   # 自定义单个 CIDR（覆盖自动获取）
+  python generate_ips.py --no-zip-cm        # 禁用 Senflare 源，仅用 CIDR
 """
 
 import os
 import sys
 import time
-import ssl
 import random
 import ipaddress
 import socket
@@ -46,12 +40,11 @@ HTTP_TIMEOUT = 5
 TCP_TIMEOUT = 3
 MAX_WORKERS = 200
 BATCH_SIZE = 500
-
 BANDWIDTH_TEST_URLS = [
-    "https://cachefly.cachefly.net/10mb.test",
-    "https://speedtest.tele2.net/10MB.zip",
+    "https://speed.cloudflare.com/__down?bytes={size}",
+    "https://cp.cloudflare.com/__down?bytes={size}",
 ]
-BANDWIDTH_TEST_SIZE = 10 * 1024 * 1024
+BANDWIDTH_TEST_SIZE = 5 * 1024 * 1024
 BANDWIDTH_TIMEOUT = 15
 LATENCY_FILTER_PCT = 30
 
@@ -62,28 +55,6 @@ ZIP_CM_URL = (
 )
 PREFERRED_REGIONS = {"HK", "JP", "SG"}
 
-# ===== 地区查询配置 =====
-GEO_API_URL = "http://ip-api.com/batch?lang=zh-CN"
-GEO_BATCH_LIMIT = 100
-GEO_TIMEOUT = 15
-
-# ===================================================================
-# ASN 黑名单（可自行增删）
-# 已知高频触发 EIV 1034 的 ASN：
-#   AS64267 - Sprious LLC（用户反馈的 139.180.195.6 所在 ASN）
-#   AS209242 - GoDaddy（社区反馈的 1034 案例）
-#   AS54252 - SP-NYJ / Sprious LLC（Sprious 关联 ASN）
-# ===================================================================
-BLOCKED_ASNS = {
-    "AS64267",   # Sprious LLC - 高发 EIV 1034
-    "AS54252",   # Sprious LLC 关联 ASN
-    "AS209242",  # GoDaddy - 社区确认 1034 案例
-    # 在此继续添加你观察到的其他 ASN，格式 "AS12345"
-}
-
-# ===== EIV 错误码 =====
-EIV_ERROR_CODES = ("error=1034", "error=1020")
-
 # ===== 会话 =====
 session = requests.Session()
 session.headers.update({
@@ -92,73 +63,6 @@ session.headers.update({
 adapter = requests.adapters.HTTPAdapter(pool_connections=50, pool_maxsize=100, max_retries=2)
 session.mount('http://', adapter)
 session.mount('https://', adapter)
-
-
-# ===== ASN 查询（ip-api.com 单 IP 接口）=====
-def fetch_asn(ip):
-    """
-    查询单个 IP 的 ASN。
-    使用 ip-api.com 的 /json/{ip} 接口，返回字段 as 如 "AS64267 Sprious LLC"。
-    提取 ASN 编号部分（如 "AS64267"）返回；失败返回 None。
-    """
-    try:
-        resp = session.get(
-            f"http://ip-api.com/json/{ip}?fields=as",
-            timeout=5,
-            verify=False,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            as_str = data.get("as", "")
-            if as_str:
-                # 格式为 "AS64267 Sprious LLC"，取第一段
-                asn = as_str.split(" ", 1)[0].strip().upper()
-                if asn.startswith("AS"):
-                    return asn
-    except Exception:
-        pass
-    return None
-
-
-def filter_blocked_asn(ips, max_workers=MAX_WORKERS):
-    """
-    并发查询 IP 的 ASN，过滤掉 BLOCKED_ASNS 中的 ASN。
-    返回 (filtered_ips, blocked_count, asn_stats)
-    """
-    if not BLOCKED_ASNS:
-        return ips, 0, {}
-
-    kept = []
-    blocked = 0
-    asn_stats = {}
-    total = len(ips)
-    done = 0
-
-    with ThreadPoolExecutor(max_workers=min(max_workers, 50)) as pool:
-        futures = {pool.submit(fetch_asn, ip): ip for ip in ips}
-        for f in as_completed(futures):
-            done += 1
-            ip = futures[f]
-            try:
-                asn = f.result()
-                if asn and asn in BLOCKED_ASNS:
-                    blocked += 1
-                    asn_stats[asn] = asn_stats.get(asn, 0) + 1
-                    logger.info(f"    🚫 跳过 {ip}（ASN={asn} 在黑名单中）")
-                else:
-                    kept.append(ip)
-                    if asn:
-                        asn_stats[asn] = asn_stats.get(asn, 0) + 1
-            except Exception:
-                kept.append(ip)  # 查询失败时保守放行
-            if done % 50 == 0:
-                logger.info(f"    ASN 查询进度: {done}/{total}（已过滤 {blocked} 个）")
-
-    logger.info(f"✅ ASN 黑名单过滤: {total} → {len(kept)} 个 IP（过滤 {blocked} 个）")
-    if blocked:
-        blocked_detail = ", ".join(f"{k}={v}" for k, v in sorted(asn_stats.items()) if k in BLOCKED_ASNS)
-        logger.info(f"  🚫 被过滤 ASN: {blocked_detail}")
-    return kept, blocked, asn_stats
 
 
 # ===== 动态获取 Cloudflare CIDR =====
@@ -183,7 +87,7 @@ def fetch_cloudflare_cidrs():
     return FALLBACK_CIDRS
 
 
-# ===== 地区判断 =====
+# ===== 地区判断：HK / JP / SG 优先 =====
 def is_preferred_region(location):
     if not location:
         return False
@@ -202,17 +106,7 @@ def is_preferred_region(location):
 def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
     preferred, others = [], []
     try:
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/120.0.0.0 Safari/537.36"
-            ),
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Referer": "https://github.com/",
-        }
-        resp = session.get(url, headers=headers, timeout=20, verify=False)
+        resp = session.get(url, timeout=20, verify=False)
         resp.raise_for_status()
         for line in resp.text.splitlines():
             line = line.strip()
@@ -252,117 +146,41 @@ def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
     return preferred, others
 
 
-# ===================================================================
-# 阶段 1：CF 反代验证（多信号 + EIV 检测）
-# ===================================================================
-def check_cf_proxy(ip):
-    """
-    多信号验证 IP 是否反代 Cloudflare，并过滤 EIV 受限 IP。
-    """
+# ===== 阶段 1：HTTP 400 过滤（http://ip:443）=====
+def check_http_400(ip):
     try:
         resp = session.request(
             "HEAD", f"http://{ip}:443/",
             timeout=HTTP_TIMEOUT, allow_redirects=False, verify=False,
         )
-        if resp.status_code != 400:
-            return False, []
-    except Exception:
-        return False, []
-
-    signals = ["http_400"]
-    medium_score = 1
-
-    try:
-        resp = session.get(
-            f"https://{ip}/cdn-cgi/trace",
-            timeout=HTTP_TIMEOUT, verify=False, allow_redirects=False,
-        )
-        text = resp.text or ""
-        for code in EIV_ERROR_CODES:
-            if code in text:
-                return False, [f"eiv_{code.split('=')[1]}"]
-        if resp.status_code == 200 and "colo=" in text and "ip=" in text:
-            signals.append("cdn_cgi_trace")
-            return True, signals
+        if resp.status_code == 400:
+            return True
     except Exception:
         pass
-
-    try:
-        resp = session.get(
-            f"https://{ip}/",
-            timeout=HTTP_TIMEOUT, verify=False, allow_redirects=False,
-        )
-        body = resp.text or ""
-        for code in ("1034", "1020"):
-            if f"error {code}" in body.lower() or f'"code":{code}' in body:
-                return False, [f"eiv_{code}"]
-
-        if resp.status_code in (400, 403):
-            signals.append(f"https_no_sni_{resp.status_code}")
-            medium_score += 1
-    except requests.exceptions.SSLError:
-        signals.append("tls_no_sni_fail")
-        medium_score += 1
-    except Exception:
-        pass
-
-    if medium_score < 2:
-        try:
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            with socket.create_connection((ip, 443), timeout=TCP_TIMEOUT) as sock:
-                with ctx.wrap_socket(sock, server_hostname=ip) as ssock:
-                    cert = ssock.getpeercert(binary_form=False)
-                    cert_str = str(cert).lower()
-                    if "cloudflare" in cert_str:
-                        signals.append("cert_cloudflare")
-                        medium_score += 1
-        except Exception:
-            pass
-
-    return medium_score >= 2, signals
+    return False
 
 
-def filter_cf_ips(ips, max_workers=MAX_WORKERS):
-    valid = []
-    signal_stats = {}
-    eiv_blocked = 0
-    total = len(ips)
-    done = 0
+def filter_400_ips(ips, max_workers=MAX_WORKERS):
+    valid, total, done = [], len(ips), 0
     for i in range(0, total, BATCH_SIZE):
         batch = ips[i:i + BATCH_SIZE]
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = {pool.submit(check_cf_proxy, ip): ip for ip in batch}
+            futures = {pool.submit(check_http_400, ip): ip for ip in batch}
             for f in as_completed(futures):
                 done += 1
                 ip = futures[f]
                 try:
-                    is_cf, signals = f.result()
-                    if is_cf:
+                    if f.result():
                         valid.append(ip)
-                        for s in signals:
-                            signal_stats[s] = signal_stats.get(s, 0) + 1
-                    else:
-                        if any(s.startswith("eiv_") for s in signals):
-                            eiv_blocked += 1
-                            for s in signals:
-                                signal_stats[s] = signal_stats.get(s, 0) + 1
                 except:
                     pass
-                if done % 500 == 0:
-                    logger.info(
-                        f"  CF 验证进度: {done}/{total}"
-                        f"（已通过 {len(valid)} 个，EIV 拦截 {eiv_blocked} 个）"
-                    )
-    logger.info(f"✅ CF 反代验证: {total} → {len(valid)} 个 IP（EIV 拦截 {eiv_blocked} 个）")
-    if signal_stats:
-        stats_str = ", ".join(f"{k}={v}" for k, v in sorted(signal_stats.items()))
-        logger.info(f"  📊 信号统计: {stats_str}")
+                if done % 1000 == 0:
+                    logger.info(f"  HTTP 过滤进度: {done}/{total}（已找到 {len(valid)} 个 400 IP）")
+    logger.info(f"✅ HTTP 400 过滤: {total} → {len(valid)} 个 IP")
     return valid
 
 
-# ===== 阶段 2：TCP 测试 =====
+# ===== 阶段 2：TCP 连通性 + 延迟 =====
 def tcp_ping(ip):
     min_delay = float('inf')
     for port in (443, 80):
@@ -396,9 +214,7 @@ def test_tcp_batch(ips, max_workers=MAX_WORKERS):
                 except:
                     pass
                 if done % 1000 == 0:
-                    logger.info(
-                        f"  TCP 测试进度: {done}/{total}（已找到 {len(available)} 个可用 IP）"
-                    )
+                    logger.info(f"  TCP 测试进度: {done}/{total}（已找到 {len(available)} 个可用 IP）")
     logger.info(f"✅ TCP 测试: {total} → {len(available)} 个可用 IP")
     return available
 
@@ -412,13 +228,12 @@ def latency_filter(ip_delay_list, percentage=LATENCY_FILTER_PCT):
     return sorted_list[:keep]
 
 
-# ===== 阶段 4：带宽测速 =====
+# ===== 阶段 4：带宽测试 =====
 def test_bandwidth(ip):
-    urls = [url.format(size=BANDWIDTH_TEST_SIZE) if "{size}" in url else url
-            for url in BANDWIDTH_TEST_URLS]
+    urls = [url.format(size=BANDWIDTH_TEST_SIZE) for url in BANDWIDTH_TEST_URLS]
     best_speed = 0
     for url in urls:
-        for _ in range(2):
+        for _ in range(3):
             try:
                 resp = session.get(url, timeout=BANDWIDTH_TIMEOUT, stream=True, verify=False)
                 if resp.status_code == 200:
@@ -456,53 +271,9 @@ def calculate_score(delay, bandwidth):
     return round(delay_score + bw_score + 30, 1)
 
 
-# ===== 批量查询 IP 地区 =====
-def enrich_with_region(collected):
-    if not collected:
-        return {}
-    ips = [item[0] for item in collected]
-    region_map = {}
-
-    for i in range(0, len(ips), GEO_BATCH_LIMIT):
-        batch = ips[i:i + GEO_BATCH_LIMIT]
-        payload = [{"query": ip} for ip in batch]
-        try:
-            resp = session.post(
-                GEO_API_URL, json=payload, timeout=GEO_TIMEOUT, verify=False,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            for item in data:
-                ip = item.get("query")
-                if not ip:
-                    continue
-                if item.get("status") == "success":
-                    region_map[ip] = {
-                        "country": item.get("country", ""),
-                        "regionName": item.get("regionName", ""),
-                        "city": item.get("city", ""),
-                        "isp": item.get("isp", ""),
-                    }
-                else:
-                    region_map[ip] = {
-                        "country": "未知", "regionName": "", "city": "", "isp": "",
-                    }
-        except Exception as e:
-            logger.warning(f"  ⚠️ 地区查询失败（batch {i}）: {e}")
-            for ip in batch:
-                region_map.setdefault(
-                    ip, {"country": "未知", "regionName": "", "city": "", "isp": ""}
-                )
-        if i + GEO_BATCH_LIMIT < len(ips):
-            time.sleep(2.0)
-    return region_map
-
-
 # ===== 保存结果 =====
-def _save_results(collected, output_dir, region_map=None):
+def _save_results(collected, output_dir):
     os.makedirs(output_dir, exist_ok=True)
-    region_map = region_map or {}
-
     with open(os.path.join(output_dir, 'IPlist.txt'), 'w') as f:
         for ip, _, _, _ in collected:
             f.write(f"{ip}\n")
@@ -511,14 +282,7 @@ def _save_results(collected, output_dir, region_map=None):
             f.write(f"{ip}\n")
     with open(os.path.join(output_dir, 'Ranking.txt'), 'w') as f:
         for i, (ip, delay, bw, score) in enumerate(collected, 1):
-            loc = region_map.get(ip, {})
-            location_str = " / ".join(
-                [x for x in [loc.get("country", ""), loc.get("regionName", ""), loc.get("city", "")] if x]
-            ) or "未知"
-            f.write(
-                f"[{i}/{len(collected)}] {ip} 延迟={delay}ms 带宽={bw:.2f}Mbps "
-                f"评分={score} 地区={location_str} ISP={loc.get('isp', '')}\n"
-            )
+            f.write(f"[{i}/{len(collected)}] {ip} 延迟={delay}ms 带宽={bw:.2f}Mbps 评分={score}\n")
     with open(os.path.join(output_dir, 'generated_ips.txt'), 'w') as f:
         for ip, _, _, _ in collected:
             f.write(f"{ip}\n")
@@ -548,7 +312,7 @@ def pick_priority_batch(zip_pref_pool, zip_other_pool, cidr_pool, seen_ips, batc
 
 # ===== 主程序 =====
 def main():
-    parser = argparse.ArgumentParser(description="CFIPS 优选 IP 采集器（ASN 黑名单 + CF 反代验证 + EIV 检测）")
+    parser = argparse.ArgumentParser(description="CFIPS CIDR 扫描优选 IP 采集器（Senflare HK/JP/SG 优先）")
     parser.add_argument("--cidr", nargs="+", default=None)
     parser.add_argument("--sample", type=int, default=0)
     parser.add_argument("--workers", type=int, default=MAX_WORKERS)
@@ -558,11 +322,6 @@ def main():
     parser.add_argument("--target-count", type=int, default=16)
     parser.add_argument("--zip-cm-url", default=ZIP_CM_URL)
     parser.add_argument("--no-zip-cm", action="store_true")
-    parser.add_argument("--no-region", action="store_true", help="跳过地区查询")
-    parser.add_argument("--no-cf-verify", action="store_true",
-                        help="跳过 CF 多信号验证，仅用 http 400（不检测 EIV）")
-    parser.add_argument("--no-asn-filter", action="store_true",
-                        help="禁用 ASN 黑名单过滤")
     args = parser.parse_args()
 
     start = time.time()
@@ -591,18 +350,15 @@ def main():
 
     round_num, collected, seen_ips = 0, [], set()
     cnt_pref = cnt_other = cnt_cidr = 0
-    total_asn_blocked = 0
 
     cidr_summary = " + ".join(cidrs[:5]) + (f" ... 共 {len(cidrs)} 个" if len(cidrs) > 5 else "")
     print("=" * 60)
-    print("CFIPS 优选 IP 采集器（ASN 黑名单 + CF 反代验证 + EIV 检测）")
+    print("CFIPS CIDR 扫描优选 IP 采集器（Senflare HK/JP/SG 优先）")
     print(f"CIDR 来源: {'手动指定' if args.cidr else 'Cloudflare 官方 ips-v4'}")
     print(f"CIDR 摘要: {cidr_summary}")
     print(f"Senflare 源: {'禁用' if args.no_zip_cm else args.zip_cm_url}")
     print(f"Senflare 池: HK/JP/SG={len(zip_pref_pool)} | 其它={len(zip_other_pool)} | CIDR={len(cidr_pool)}")
     print("抽取策略: Senflare[HK/JP/SG] → Senflare[其它] → CIDR")
-    print(f"ASN 黑名单: {'禁用' if args.no_asn_filter else ', '.join(sorted(BLOCKED_ASNS)) or '空'}")
-    print(f"CF 反代验证: {'跳过（仅 http 400）' if args.no_cf_verify else '多信号 + EIV 检测'}")
     print(f"总候选: {total_candidates} | 目标: {target} 个优选 IP")
     print("=" * 60)
 
@@ -633,50 +389,16 @@ def main():
             f"剩余 HK/JP/SG={pref_rem - from_pref}，累计 {len(collected)}/{target}"
         )
 
-        # ===== 阶段 0：ASN 黑名单过滤 =====
-        if not args.no_asn_filter and BLOCKED_ASNS:
-            logger.info(f"  🚫 ASN 黑名单过滤（黑名单: {', '.join(sorted(BLOCKED_ASNS))}）...")
-            batch_ips, blocked_this_round, _ = filter_blocked_asn(batch_ips, max_workers)
-            total_asn_blocked += blocked_this_round
-            if not batch_ips:
-                logger.info(f"  ⏭️ 本轮所有 IP 均被 ASN 黑名单过滤，继续下一轮")
-                continue
-
-        # ===== 阶段 1：CF 反代验证 =====
-        if args.no_cf_verify:
-            logger.info(f"  🌐 HTTP 400 过滤（http://ip:443，快速模式）...")
-            ips_cf = []
-
-            def _chk(ip):
-                try:
-                    r = session.request(
-                        "HEAD", f"http://{ip}:443/",
-                        timeout=HTTP_TIMEOUT, allow_redirects=False, verify=False,
-                    )
-                    return r.status_code == 400
-                except Exception:
-                    return False
-
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futures = {pool.submit(_chk, ip): ip for ip in batch_ips}
-                for f in as_completed(futures):
-                    try:
-                        if f.result():
-                            ips_cf.append(futures[f])
-                    except:
-                        pass
-            logger.info(f"✅ HTTP 400 过滤: {len(batch_ips)} → {len(ips_cf)} 个 IP")
-        else:
-            logger.info(f"  🛡️ CF 反代验证（http 400 + trace + SNI + 证书 + EIV 检测）...")
-            ips_cf = filter_cf_ips(batch_ips, max_workers)
-
-        if not ips_cf:
-            logger.info(f"  ⏭️ 本轮无 CF 反代 IP，继续下一轮")
+        # ===== 阶段 1：HTTP 400 过滤 =====
+        logger.info(f"  🌐 HTTP 400 过滤（http://ip:443）...")
+        ips_400 = filter_400_ips(batch_ips, max_workers)
+        if not ips_400:
+            logger.info(f"  ⏭️ 本轮无 400 IP，继续下一轮")
             continue
 
         # ===== 阶段 2：TCP 测试 =====
         logger.info(f"  🔍 TCP 测试...")
-        tcp_ok = test_tcp_batch(ips_cf, max_workers)
+        tcp_ok = test_tcp_batch(ips_400, max_workers)
         if not tcp_ok:
             logger.info(f"  ⏭️ 本轮无 TCP 可用 IP，继续下一轮")
             continue
@@ -712,27 +434,13 @@ def main():
 
     collected.sort(key=lambda x: x[3], reverse=True)
     collected = collected[:target]
-
-    region_map = {}
-    if not args.no_region and collected:
-        logger.info(f"\n🌍 查询 {len(collected)} 个 IP 的地理位置...")
-        region_map = enrich_with_region(collected)
-        logger.info("✅ 地区查询完成")
-        for ip, delay, bw, score in collected:
-            loc = region_map.get(ip, {})
-            location_str = " / ".join(
-                [x for x in [loc.get("country", ""), loc.get("regionName", ""), loc.get("city", "")] if x]
-            ) or "未知"
-            logger.info(f"    🌐 {ip} → {location_str} (ISP: {loc.get('isp', '未知')})")
-
-    _save_results(collected, args.output_dir, region_map)
+    _save_results(collected, args.output_dir)
 
     elapsed = round(time.time() - start, 1)
     print(f"\n{'='*60}")
     print(f"✅ 完成！共 {len(collected)} 个优选 IP，耗时 {elapsed}s")
     print(f"  测试轮次: {round_num} | 累计测试: {len(seen_ips)} 个 "
           f"(HK/JP/SG {cnt_pref} / 其它 {cnt_other} / cidr {cnt_cidr})")
-    print(f"  ASN 黑名单累计过滤: {total_asn_blocked} 个 IP")
     print("📄 输出: generated_ips.txt, IPlist.txt, IPlist-Pro.txt, Ranking.txt")
     print(f"{'='*60}")
 
