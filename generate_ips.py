@@ -3,18 +3,20 @@
 """
 CFIPS 优选 IP 采集器（CIDR 扫描版 - 步骤 1/2）
 ================================================
-抽取优先级：Senflare 源 HK/JP/SG 地区 → Senflare 源其它地区 → CIDR 池。
-采集完成后自动查询每个 IP 的地理位置（国家/地区/城市/ISP）。
+抽取优先级：Senflare 源 HK/JP/SG → Senflare 源其它 → CIDR 池。
+阶段1：CF 反代验证（多信号）→ 阶段2：TCP → 阶段3：延迟 → 阶段4：带宽
+采集完成后自动查询 IP 地理位置。
 
 用法：
   python generate_ips.py                    # 自动从 cloudflare.com/ips-v4 获取 CIDR
-  python generate_ips.py --cidr 104.26.0.0/20   # 自定义单个 CIDR
-  python generate_ips.py --no-zip-cm        # 禁用 Senflare 源，仅用 CIDR
+  python generate_ips.py --cidr 104.26.0.0/20
+  python generate_ips.py --no-zip-cm
 """
 
 import os
 import sys
 import time
+import ssl
 import random
 import ipaddress
 import socket
@@ -55,7 +57,7 @@ ZIP_CM_URL = (
 )
 PREFERRED_REGIONS = {"HK", "JP", "SG"}
 
-# ===== 地区查询配置（ip-api.com 批量接口）=====
+# ===== 地区查询配置 =====
 GEO_API_URL = "http://ip-api.com/batch?lang=zh-CN"
 GEO_BATCH_LIMIT = 100
 GEO_TIMEOUT = 15
@@ -92,7 +94,7 @@ def fetch_cloudflare_cidrs():
     return FALLBACK_CIDRS
 
 
-# ===== 地区判断：HK / JP / SG 优先 =====
+# ===== 地区判断 =====
 def is_preferred_region(location):
     if not location:
         return False
@@ -151,37 +153,117 @@ def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
     return preferred, others
 
 
-# ===== 阶段 1：HTTP 400 过滤 =====
-def check_http_400(ip):
+# ===================================================================
+# 阶段 1：CF 反代验证（多信号组合）
+# ===================================================================
+def check_cf_proxy(ip):
+    """
+    多信号验证 IP 是否反代 Cloudflare。
+
+    强信号（任一即通过）：
+      - cdn_cgi_trace: /cdn-cgi/trace 返回正常 trace（CF 边缘节点专属端点）
+
+    中信号组合（必须 http_400 + 至少 1 个其他中信号）：
+      - http_400:                http://ip:443 返回 400
+      - https_no_sni_400/403:    https://ip/ 无有效域名 SNI 时返回 400/403
+      - tls_no_sni_fail:         https://ip/ TLS 握手失败（SNI 依赖）
+      - cert_cloudflare:         TLS 证书包含 cloudflare 特征
+
+    返回 (is_cf: bool, signals: list[str])
+    """
+    # 1) 快速筛选：http://ip:443 必须返回 400
     try:
         resp = session.request(
             "HEAD", f"http://{ip}:443/",
             timeout=HTTP_TIMEOUT, allow_redirects=False, verify=False,
         )
-        if resp.status_code == 400:
-            return True
+        if resp.status_code != 400:
+            return False, []
+    except Exception:
+        return False, []
+
+    signals = ["http_400"]
+    medium_score = 1
+
+    # 2) 强信号：/cdn-cgi/trace
+    try:
+        resp = session.get(
+            f"https://{ip}/cdn-cgi/trace",
+            timeout=HTTP_TIMEOUT, verify=False, allow_redirects=False,
+        )
+        text = resp.text or ""
+        if resp.status_code == 200 and "colo=" in text and "ip=" in text:
+            signals.append("cdn_cgi_trace")
+            return True, signals  # 强信号直接通过
     except Exception:
         pass
-    return False
+
+    # 3) 中信号：https://ip/ 无有效域名 SNI 的行为
+    try:
+        resp = session.get(
+            f"https://{ip}/",
+            timeout=HTTP_TIMEOUT, verify=False, allow_redirects=False,
+        )
+        if resp.status_code in (400, 403):
+            signals.append(f"https_no_sni_{resp.status_code}")
+            medium_score += 1
+    except requests.exceptions.SSLError:
+        signals.append("tls_no_sni_fail")
+        medium_score += 1
+    except Exception:
+        pass
+
+    # 4) 中信号：证书检查（仅当其他信号不足时）
+    if medium_score < 2:
+        try:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            with socket.create_connection((ip, 443), timeout=TCP_TIMEOUT) as sock:
+                with ctx.wrap_socket(sock, server_hostname=ip) as ssock:
+                    cert = ssock.getpeercert(binary_form=False)
+                    cert_str = str(cert).lower()
+                    if "cloudflare" in cert_str:
+                        signals.append("cert_cloudflare")
+                        medium_score += 1
+        except Exception:
+            pass
+
+    return medium_score >= 2, signals
 
 
-def filter_400_ips(ips, max_workers=MAX_WORKERS):
-    valid, total, done = [], len(ips), 0
+def filter_cf_ips(ips, max_workers=MAX_WORKERS):
+    """
+    并发运行 CF 反代验证。
+    返回通过的 IP 列表，并在日志中输出信号统计。
+    """
+    valid = []
+    signal_stats = {}
+    total = len(ips)
+    done = 0
     for i in range(0, total, BATCH_SIZE):
         batch = ips[i:i + BATCH_SIZE]
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = {pool.submit(check_http_400, ip): ip for ip in batch}
+            futures = {pool.submit(check_cf_proxy, ip): ip for ip in batch}
             for f in as_completed(futures):
                 done += 1
                 ip = futures[f]
                 try:
-                    if f.result():
+                    is_cf, signals = f.result()
+                    if is_cf:
                         valid.append(ip)
+                        for s in signals:
+                            signal_stats[s] = signal_stats.get(s, 0) + 1
                 except:
                     pass
-                if done % 1000 == 0:
-                    logger.info(f"  HTTP 过滤进度: {done}/{total}（已找到 {len(valid)} 个 400 IP）")
-    logger.info(f"✅ HTTP 400 过滤: {total} → {len(valid)} 个 IP")
+                if done % 500 == 0:
+                    logger.info(
+                        f"  CF 验证进度: {done}/{total}（已通过 {len(valid)} 个）"
+                    )
+    logger.info(f"✅ CF 反代验证: {total} → {len(valid)} 个 IP")
+    if signal_stats:
+        stats_str = ", ".join(f"{k}={v}" for k, v in sorted(signal_stats.items()))
+        logger.info(f"  📊 信号统计: {stats_str}")
     return valid
 
 
@@ -219,7 +301,9 @@ def test_tcp_batch(ips, max_workers=MAX_WORKERS):
                 except:
                     pass
                 if done % 1000 == 0:
-                    logger.info(f"  TCP 测试进度: {done}/{total}（已找到 {len(available)} 个可用 IP）")
+                    logger.info(
+                        f"  TCP 测试进度: {done}/{total}（已找到 {len(available)} 个可用 IP）"
+                    )
     logger.info(f"✅ TCP 测试: {total} → {len(available)} 个可用 IP")
     return available
 
@@ -276,15 +360,10 @@ def calculate_score(delay, bandwidth):
     return round(delay_score + bw_score + 30, 1)
 
 
-# ===== 新增：批量查询 IP 地区 =====
+# ===== 批量查询 IP 地区 =====
 def enrich_with_region(collected):
-    """
-    对 collected 中的每个 IP 调用 ip-api.com/batch 查询地区信息。
-    返回 dict: {ip: {"country": ..., "regionName": ..., "city": ..., "isp": ...}}
-    """
     if not collected:
         return {}
-
     ips = [item[0] for item in collected]
     region_map = {}
 
@@ -293,10 +372,7 @@ def enrich_with_region(collected):
         payload = [{"query": ip} for ip in batch]
         try:
             resp = session.post(
-                GEO_API_URL,
-                json=payload,
-                timeout=GEO_TIMEOUT,
-                verify=False,
+                GEO_API_URL, json=payload, timeout=GEO_TIMEOUT, verify=False,
             )
             resp.raise_for_status()
             data = resp.json()
@@ -313,24 +389,20 @@ def enrich_with_region(collected):
                     }
                 else:
                     region_map[ip] = {
-                        "country": "未知",
-                        "regionName": "",
-                        "city": "",
-                        "isp": "",
+                        "country": "未知", "regionName": "", "city": "", "isp": "",
                     }
         except Exception as e:
             logger.warning(f"  ⚠️ 地区查询失败（batch {i}）: {e}")
             for ip in batch:
-                region_map.setdefault(ip, {"country": "未知", "regionName": "", "city": "", "isp": ""})
-
-        # 免费版限制 45 次/分钟，批量请求之间稍作停顿
+                region_map.setdefault(
+                    ip, {"country": "未知", "regionName": "", "city": "", "isp": ""}
+                )
         if i + GEO_BATCH_LIMIT < len(ips):
             time.sleep(1.5)
-
     return region_map
 
 
-# ===== 保存结果（含地区信息）=====
+# ===== 保存结果 =====
 def _save_results(collected, output_dir, region_map=None):
     os.makedirs(output_dir, exist_ok=True)
     region_map = region_map or {}
@@ -344,14 +416,12 @@ def _save_results(collected, output_dir, region_map=None):
     with open(os.path.join(output_dir, 'Ranking.txt'), 'w') as f:
         for i, (ip, delay, bw, score) in enumerate(collected, 1):
             loc = region_map.get(ip, {})
-            country = loc.get("country", "")
-            region_name = loc.get("regionName", "")
-            city = loc.get("city", "")
-            isp = loc.get("isp", "")
-            location_str = " / ".join([x for x in [country, region_name, city] if x]) or "未知"
+            location_str = " / ".join(
+                [x for x in [loc.get("country", ""), loc.get("regionName", ""), loc.get("city", "")] if x]
+            ) or "未知"
             f.write(
                 f"[{i}/{len(collected)}] {ip} 延迟={delay}ms 带宽={bw:.2f}Mbps "
-                f"评分={score} 地区={location_str} ISP={isp}\n"
+                f"评分={score} 地区={location_str} ISP={loc.get('isp', '')}\n"
             )
     with open(os.path.join(output_dir, 'generated_ips.txt'), 'w') as f:
         for ip, _, _, _ in collected:
@@ -382,7 +452,7 @@ def pick_priority_batch(zip_pref_pool, zip_other_pool, cidr_pool, seen_ips, batc
 
 # ===== 主程序 =====
 def main():
-    parser = argparse.ArgumentParser(description="CFIPS CIDR 扫描优选 IP 采集器（Senflare HK/JP/SG 优先 + 地区查询）")
+    parser = argparse.ArgumentParser(description="CFIPS 优选 IP 采集器（含 CF 反代验证 + 地区查询）")
     parser.add_argument("--cidr", nargs="+", default=None)
     parser.add_argument("--sample", type=int, default=0)
     parser.add_argument("--workers", type=int, default=MAX_WORKERS)
@@ -392,8 +462,9 @@ def main():
     parser.add_argument("--target-count", type=int, default=16)
     parser.add_argument("--zip-cm-url", default=ZIP_CM_URL)
     parser.add_argument("--no-zip-cm", action="store_true")
-    parser.add_argument("--no-region", action="store_true",
-                        help="跳过采集后的地区查询步骤")
+    parser.add_argument("--no-region", action="store_true", help="跳过地区查询")
+    parser.add_argument("--no-cf-verify", action="store_true",
+                        help="跳过 CF 反代多信号验证，仅用 http 400 判断")
     args = parser.parse_args()
 
     start = time.time()
@@ -425,12 +496,13 @@ def main():
 
     cidr_summary = " + ".join(cidrs[:5]) + (f" ... 共 {len(cidrs)} 个" if len(cidrs) > 5 else "")
     print("=" * 60)
-    print("CFIPS CIDR 扫描优选 IP 采集器（Senflare HK/JP/SG 优先）")
+    print("CFIPS 优选 IP 采集器（CF 反代验证 + 地区查询）")
     print(f"CIDR 来源: {'手动指定' if args.cidr else 'Cloudflare 官方 ips-v4'}")
     print(f"CIDR 摘要: {cidr_summary}")
     print(f"Senflare 源: {'禁用' if args.no_zip_cm else args.zip_cm_url}")
     print(f"Senflare 池: HK/JP/SG={len(zip_pref_pool)} | 其它={len(zip_other_pool)} | CIDR={len(cidr_pool)}")
     print("抽取策略: Senflare[HK/JP/SG] → Senflare[其它] → CIDR")
+    print(f"CF 反代验证: {'跳过（仅 http 400）' if args.no_cf_verify else '多信号组合（trace / SNI / 证书）'}")
     print(f"总候选: {total_candidates} | 目标: {target} 个优选 IP")
     print("=" * 60)
 
@@ -461,21 +533,46 @@ def main():
             f"剩余 HK/JP/SG={pref_rem - from_pref}，累计 {len(collected)}/{target}"
         )
 
-        logger.info(f"  🌐 HTTP 400 过滤（http://ip:443）...")
-        ips_400 = filter_400_ips(batch_ips, max_workers)
-        if not ips_400:
-            logger.info(f"  ⏭️ 本轮无 400 IP，继续下一轮")
+        # ===== 阶段 1：CF 反代验证 =====
+        if args.no_cf_verify:
+            logger.info(f"  🌐 HTTP 400 过滤（http://ip:443，快速模式）...")
+            ips_cf = []
+            def _chk(ip):
+                try:
+                    r = session.request("HEAD", f"http://{ip}:443/",
+                                        timeout=HTTP_TIMEOUT, allow_redirects=False, verify=False)
+                    return r.status_code == 400
+                except Exception:
+                    return False
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {pool.submit(_chk, ip): ip for ip in batch_ips}
+                for f in as_completed(futures):
+                    try:
+                        if f.result():
+                            ips_cf.append(futures[f])
+                    except:
+                        pass
+            logger.info(f"✅ HTTP 400 过滤: {len(batch_ips)} → {len(ips_cf)} 个 IP")
+        else:
+            logger.info(f"  🛡️ CF 反代验证（http 400 + /cdn-cgi/trace + SNI + 证书）...")
+            ips_cf = filter_cf_ips(batch_ips, max_workers)
+
+        if not ips_cf:
+            logger.info(f"  ⏭️ 本轮无 CF 反代 IP，继续下一轮")
             continue
 
+        # ===== 阶段 2：TCP 测试 =====
         logger.info(f"  🔍 TCP 测试...")
-        tcp_ok = test_tcp_batch(ips_400, max_workers)
+        tcp_ok = test_tcp_batch(ips_cf, max_workers)
         if not tcp_ok:
             logger.info(f"  ⏭️ 本轮无 TCP 可用 IP，继续下一轮")
             continue
 
+        # ===== 阶段 3：延迟筛选 =====
         latency_top = latency_filter(tcp_ok, LATENCY_FILTER_PCT)
         logger.info(f"  🔍 延迟前 {LATENCY_FILTER_PCT}%：{len(latency_top)} 个 IP")
 
+        # ===== 阶段 4：带宽测速 =====
         if args.skip_bandwidth:
             for ip, delay in latency_top:
                 collected.append((ip, delay, 0, calculate_score(delay, 0)))
@@ -500,18 +597,14 @@ def main():
         _save_results(collected, args.output_dir)
         logger.info(f"  📊 第 {round_num} 轮结束：累计 {len(collected)}/{target}")
 
-    # ===== 最终排序与截断 =====
     collected.sort(key=lambda x: x[3], reverse=True)
     collected = collected[:target]
 
-    # ===== 新增：采集完成后查询地区 =====
     region_map = {}
     if not args.no_region and collected:
         logger.info(f"\n🌍 查询 {len(collected)} 个 IP 的地理位置...")
         region_map = enrich_with_region(collected)
         logger.info("✅ 地区查询完成")
-
-        # 在日志中逐条显示地区结果
         for ip, delay, bw, score in collected:
             loc = region_map.get(ip, {})
             location_str = " / ".join(
