@@ -4,11 +4,11 @@
 CFIPS 优选 IP 采集器（CIDR 扫描版 - 步骤 1/2）
 ================================================
 抽取优先级：Senflare 源 HK/JP/SG 地区 → Senflare 源其它地区 → CIDR 池。
+采集完成后自动查询每个 IP 的地理位置（国家/地区/城市/ISP）。
 
-Senflare 源格式：每行 IP:端口#地区码（兼容纯 IP 默认 443、emoji 国旗标签）。
 用法：
   python generate_ips.py                    # 自动从 cloudflare.com/ips-v4 获取 CIDR
-  python generate_ips.py --cidr 104.26.0.0/20   # 自定义单个 CIDR（覆盖自动获取）
+  python generate_ips.py --cidr 104.26.0.0/20   # 自定义单个 CIDR
   python generate_ips.py --no-zip-cm        # 禁用 Senflare 源，仅用 CIDR
 """
 
@@ -53,7 +53,12 @@ ZIP_CM_URL = (
     "https://raw.githubusercontent.com/djbadboy-56959566-qq-com/"
     "Senflare-Proxy-Test-djkyc/main2/Senflare-Proxy.txt"
 )
-PREFERRED_REGIONS = {"HK", "JP", "SG", "KR", "TW"}
+PREFERRED_REGIONS = {"HK", "JP", "SG"}
+
+# ===== 地区查询配置（ip-api.com 批量接口）=====
+GEO_API_URL = "http://ip-api.com/batch?lang=zh-CN"
+GEO_BATCH_LIMIT = 100
+GEO_TIMEOUT = 15
 
 # ===== 会话 =====
 session = requests.Session()
@@ -146,7 +151,7 @@ def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
     return preferred, others
 
 
-# ===== 阶段 1：HTTP 400 过滤（http://ip:443）=====
+# ===== 阶段 1：HTTP 400 过滤 =====
 def check_http_400(ip):
     try:
         resp = session.request(
@@ -180,7 +185,7 @@ def filter_400_ips(ips, max_workers=MAX_WORKERS):
     return valid
 
 
-# ===== 阶段 2：TCP 连通性 + 延迟 =====
+# ===== 阶段 2：TCP 测试 =====
 def tcp_ping(ip):
     min_delay = float('inf')
     for port in (443, 80):
@@ -228,7 +233,7 @@ def latency_filter(ip_delay_list, percentage=LATENCY_FILTER_PCT):
     return sorted_list[:keep]
 
 
-# ===== 阶段 4：带宽测试 =====
+# ===== 阶段 4：带宽测速 =====
 def test_bandwidth(ip):
     urls = [url.format(size=BANDWIDTH_TEST_SIZE) for url in BANDWIDTH_TEST_URLS]
     best_speed = 0
@@ -271,9 +276,65 @@ def calculate_score(delay, bandwidth):
     return round(delay_score + bw_score + 30, 1)
 
 
-# ===== 保存结果 =====
-def _save_results(collected, output_dir):
+# ===== 新增：批量查询 IP 地区 =====
+def enrich_with_region(collected):
+    """
+    对 collected 中的每个 IP 调用 ip-api.com/batch 查询地区信息。
+    返回 dict: {ip: {"country": ..., "regionName": ..., "city": ..., "isp": ...}}
+    """
+    if not collected:
+        return {}
+
+    ips = [item[0] for item in collected]
+    region_map = {}
+
+    for i in range(0, len(ips), GEO_BATCH_LIMIT):
+        batch = ips[i:i + GEO_BATCH_LIMIT]
+        payload = [{"query": ip} for ip in batch]
+        try:
+            resp = session.post(
+                GEO_API_URL,
+                json=payload,
+                timeout=GEO_TIMEOUT,
+                verify=False,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            for item in data:
+                ip = item.get("query")
+                if not ip:
+                    continue
+                if item.get("status") == "success":
+                    region_map[ip] = {
+                        "country": item.get("country", ""),
+                        "regionName": item.get("regionName", ""),
+                        "city": item.get("city", ""),
+                        "isp": item.get("isp", ""),
+                    }
+                else:
+                    region_map[ip] = {
+                        "country": "未知",
+                        "regionName": "",
+                        "city": "",
+                        "isp": "",
+                    }
+        except Exception as e:
+            logger.warning(f"  ⚠️ 地区查询失败（batch {i}）: {e}")
+            for ip in batch:
+                region_map.setdefault(ip, {"country": "未知", "regionName": "", "city": "", "isp": ""})
+
+        # 免费版限制 45 次/分钟，批量请求之间稍作停顿
+        if i + GEO_BATCH_LIMIT < len(ips):
+            time.sleep(1.5)
+
+    return region_map
+
+
+# ===== 保存结果（含地区信息）=====
+def _save_results(collected, output_dir, region_map=None):
     os.makedirs(output_dir, exist_ok=True)
+    region_map = region_map or {}
+
     with open(os.path.join(output_dir, 'IPlist.txt'), 'w') as f:
         for ip, _, _, _ in collected:
             f.write(f"{ip}\n")
@@ -282,7 +343,16 @@ def _save_results(collected, output_dir):
             f.write(f"{ip}\n")
     with open(os.path.join(output_dir, 'Ranking.txt'), 'w') as f:
         for i, (ip, delay, bw, score) in enumerate(collected, 1):
-            f.write(f"[{i}/{len(collected)}] {ip} 延迟={delay}ms 带宽={bw:.2f}Mbps 评分={score}\n")
+            loc = region_map.get(ip, {})
+            country = loc.get("country", "")
+            region_name = loc.get("regionName", "")
+            city = loc.get("city", "")
+            isp = loc.get("isp", "")
+            location_str = " / ".join([x for x in [country, region_name, city] if x]) or "未知"
+            f.write(
+                f"[{i}/{len(collected)}] {ip} 延迟={delay}ms 带宽={bw:.2f}Mbps "
+                f"评分={score} 地区={location_str} ISP={isp}\n"
+            )
     with open(os.path.join(output_dir, 'generated_ips.txt'), 'w') as f:
         for ip, _, _, _ in collected:
             f.write(f"{ip}\n")
@@ -312,7 +382,7 @@ def pick_priority_batch(zip_pref_pool, zip_other_pool, cidr_pool, seen_ips, batc
 
 # ===== 主程序 =====
 def main():
-    parser = argparse.ArgumentParser(description="CFIPS CIDR 扫描优选 IP 采集器（Senflare HK/JP/SG 优先）")
+    parser = argparse.ArgumentParser(description="CFIPS CIDR 扫描优选 IP 采集器（Senflare HK/JP/SG 优先 + 地区查询）")
     parser.add_argument("--cidr", nargs="+", default=None)
     parser.add_argument("--sample", type=int, default=0)
     parser.add_argument("--workers", type=int, default=MAX_WORKERS)
@@ -322,6 +392,8 @@ def main():
     parser.add_argument("--target-count", type=int, default=16)
     parser.add_argument("--zip-cm-url", default=ZIP_CM_URL)
     parser.add_argument("--no-zip-cm", action="store_true")
+    parser.add_argument("--no-region", action="store_true",
+                        help="跳过采集后的地区查询步骤")
     args = parser.parse_args()
 
     start = time.time()
@@ -389,25 +461,21 @@ def main():
             f"剩余 HK/JP/SG={pref_rem - from_pref}，累计 {len(collected)}/{target}"
         )
 
-        # ===== 阶段 1：HTTP 400 过滤 =====
         logger.info(f"  🌐 HTTP 400 过滤（http://ip:443）...")
         ips_400 = filter_400_ips(batch_ips, max_workers)
         if not ips_400:
             logger.info(f"  ⏭️ 本轮无 400 IP，继续下一轮")
             continue
 
-        # ===== 阶段 2：TCP 测试 =====
         logger.info(f"  🔍 TCP 测试...")
         tcp_ok = test_tcp_batch(ips_400, max_workers)
         if not tcp_ok:
             logger.info(f"  ⏭️ 本轮无 TCP 可用 IP，继续下一轮")
             continue
 
-        # ===== 阶段 3：延迟筛选 =====
         latency_top = latency_filter(tcp_ok, LATENCY_FILTER_PCT)
         logger.info(f"  🔍 延迟前 {LATENCY_FILTER_PCT}%：{len(latency_top)} 个 IP")
 
-        # ===== 阶段 4：带宽测速 =====
         if args.skip_bandwidth:
             for ip, delay in latency_top:
                 collected.append((ip, delay, 0, calculate_score(delay, 0)))
@@ -432,9 +500,26 @@ def main():
         _save_results(collected, args.output_dir)
         logger.info(f"  📊 第 {round_num} 轮结束：累计 {len(collected)}/{target}")
 
+    # ===== 最终排序与截断 =====
     collected.sort(key=lambda x: x[3], reverse=True)
     collected = collected[:target]
-    _save_results(collected, args.output_dir)
+
+    # ===== 新增：采集完成后查询地区 =====
+    region_map = {}
+    if not args.no_region and collected:
+        logger.info(f"\n🌍 查询 {len(collected)} 个 IP 的地理位置...")
+        region_map = enrich_with_region(collected)
+        logger.info("✅ 地区查询完成")
+
+        # 在日志中逐条显示地区结果
+        for ip, delay, bw, score in collected:
+            loc = region_map.get(ip, {})
+            location_str = " / ".join(
+                [x for x in [loc.get("country", ""), loc.get("regionName", ""), loc.get("city", "")] if x]
+            ) or "未知"
+            logger.info(f"    🌐 {ip} → {location_str} (ISP: {loc.get('isp', '未知')})")
+
+    _save_results(collected, args.output_dir, region_map)
 
     elapsed = round(time.time() - start, 1)
     print(f"\n{'='*60}")
