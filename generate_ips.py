@@ -4,13 +4,15 @@
 CFIPS 优选 IP 采集器（CIDR 扫描版 - 步骤 1/2）
 ================================================
 抽取优先级：Senflare 源 HK/JP/SG → Senflare 源其它 → CIDR 池。
-阶段1：CF 反代验证（多信号）→ 阶段2：TCP → 阶段3：延迟 → 阶段4：带宽
+阶段1：CF 反代验证（多信号 + EIV 检测）→ 阶段2：TCP → 阶段3：延迟 → 阶段4：带宽
 采集完成后自动查询 IP 地理位置。
 
 用法：
   python generate_ips.py                    # 自动从 cloudflare.com/ips-v4 获取 CIDR
   python generate_ips.py --cidr 104.26.0.0/20
   python generate_ips.py --no-zip-cm
+  python generate_ips.py --no-cf-verify     # 跳过 CF 多信号验证，仅用 http 400
+  python generate_ips.py --no-region        # 跳过地区查询
 """
 
 import os
@@ -42,11 +44,13 @@ HTTP_TIMEOUT = 5
 TCP_TIMEOUT = 3
 MAX_WORKERS = 200
 BATCH_SIZE = 500
+
+# ===== 带宽测速源（改用更稳定的公共 CDN，避免 speed.cloudflare.com 403）=====
 BANDWIDTH_TEST_URLS = [
-    "https://speed.cloudflare.com/__down?bytes={size}",
-    "https://cp.cloudflare.com/__down?bytes={size}",
+    "https://cachefly.cachefly.net/10mb.test",
+    "https://speedtest.tele2.net/10MB.zip",
 ]
-BANDWIDTH_TEST_SIZE = 5 * 1024 * 1024
+BANDWIDTH_TEST_SIZE = 10 * 1024 * 1024
 BANDWIDTH_TIMEOUT = 15
 LATENCY_FILTER_PCT = 30
 
@@ -61,6 +65,9 @@ PREFERRED_REGIONS = {"HK", "JP", "SG"}
 GEO_API_URL = "http://ip-api.com/batch?lang=zh-CN"
 GEO_BATCH_LIMIT = 100
 GEO_TIMEOUT = 15
+
+# ===== EIV 错误码 =====
+EIV_ERROR_CODES = ("error=1034", "error=1020")
 
 # ===== 会话 =====
 session = requests.Session()
@@ -113,7 +120,17 @@ def is_preferred_region(location):
 def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
     preferred, others = [], []
     try:
-        resp = session.get(url, timeout=20, verify=False)
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Referer": "https://github.com/",
+        }
+        resp = session.get(url, headers=headers, timeout=20, verify=False)
         resp.raise_for_status()
         for line in resp.text.splitlines():
             line = line.strip()
@@ -154,20 +171,24 @@ def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
 
 
 # ===================================================================
-# 阶段 1：CF 反代验证（多信号组合）
+# 阶段 1：CF 反代验证（多信号组合 + EIV 检测）
 # ===================================================================
 def check_cf_proxy(ip):
     """
-    多信号验证 IP 是否反代 Cloudflare。
+    多信号验证 IP 是否反代 Cloudflare，并过滤 EIV 受限 IP。
 
     强信号（任一即通过）：
-      - cdn_cgi_trace: /cdn-cgi/trace 返回正常 trace（CF 边缘节点专属端点）
+      - cdn_cgi_trace: /cdn-cgi/trace 返回正常 trace（且不含 EIV 错误码）
 
     中信号组合（必须 http_400 + 至少 1 个其他中信号）：
       - http_400:                http://ip:443 返回 400
-      - https_no_sni_400/403:    https://ip/ 无有效域名 SNI 时返回 400/403
-      - tls_no_sni_fail:         https://ip/ TLS 握手失败（SNI 依赖）
+      - https_no_sni_400/403:    https://ip/ 无有效域名 SNI 返回 400/403
+      - tls_no_sni_fail:         https://ip/ TLS 握手失败
       - cert_cloudflare:         TLS 证书包含 cloudflare 特征
+
+    EIV 拦截（直接拒绝）：
+      - trace 内容包含 error=1034 / error=1020
+      - https://ip/ 响应体包含 1034 / 1020 错误标识
 
     返回 (is_cf: bool, signals: list[str])
     """
@@ -185,13 +206,17 @@ def check_cf_proxy(ip):
     signals = ["http_400"]
     medium_score = 1
 
-    # 2) 强信号：/cdn-cgi/trace
+    # 2) 强信号：/cdn-cgi/trace（含 EIV 检测）
     try:
         resp = session.get(
             f"https://{ip}/cdn-cgi/trace",
             timeout=HTTP_TIMEOUT, verify=False, allow_redirects=False,
         )
         text = resp.text or ""
+        # EIV 检测：优先检查
+        for code in EIV_ERROR_CODES:
+            if code in text:
+                return False, [f"eiv_{code.split('=')[1]}"]
         if resp.status_code == 200 and "colo=" in text and "ip=" in text:
             signals.append("cdn_cgi_trace")
             return True, signals  # 强信号直接通过
@@ -204,6 +229,12 @@ def check_cf_proxy(ip):
             f"https://{ip}/",
             timeout=HTTP_TIMEOUT, verify=False, allow_redirects=False,
         )
+        body = resp.text or ""
+        # 再次 EIV 检测
+        for code in ("1034", "1020"):
+            if f"error {code}" in body.lower() or f'"code":{code}' in body:
+                return False, [f"eiv_{code}"]
+
         if resp.status_code in (400, 403):
             signals.append(f"https_no_sni_{resp.status_code}")
             medium_score += 1
@@ -233,12 +264,9 @@ def check_cf_proxy(ip):
 
 
 def filter_cf_ips(ips, max_workers=MAX_WORKERS):
-    """
-    并发运行 CF 反代验证。
-    返回通过的 IP 列表，并在日志中输出信号统计。
-    """
     valid = []
     signal_stats = {}
+    eiv_blocked = 0
     total = len(ips)
     done = 0
     for i in range(0, total, BATCH_SIZE):
@@ -254,13 +282,20 @@ def filter_cf_ips(ips, max_workers=MAX_WORKERS):
                         valid.append(ip)
                         for s in signals:
                             signal_stats[s] = signal_stats.get(s, 0) + 1
+                    else:
+                        # 统计 EIV 拦截
+                        if any(s.startswith("eiv_") for s in signals):
+                            eiv_blocked += 1
+                            for s in signals:
+                                signal_stats[s] = signal_stats.get(s, 0) + 1
                 except:
                     pass
                 if done % 500 == 0:
                     logger.info(
-                        f"  CF 验证进度: {done}/{total}（已通过 {len(valid)} 个）"
+                        f"  CF 验证进度: {done}/{total}"
+                        f"（已通过 {len(valid)} 个，EIV 拦截 {eiv_blocked} 个）"
                     )
-    logger.info(f"✅ CF 反代验证: {total} → {len(valid)} 个 IP")
+    logger.info(f"✅ CF 反代验证: {total} → {len(valid)} 个 IP（EIV 拦截 {eiv_blocked} 个）")
     if signal_stats:
         stats_str = ", ".join(f"{k}={v}" for k, v in sorted(signal_stats.items()))
         logger.info(f"  📊 信号统计: {stats_str}")
@@ -319,10 +354,11 @@ def latency_filter(ip_delay_list, percentage=LATENCY_FILTER_PCT):
 
 # ===== 阶段 4：带宽测速 =====
 def test_bandwidth(ip):
-    urls = [url.format(size=BANDWIDTH_TEST_SIZE) for url in BANDWIDTH_TEST_URLS]
+    urls = [url.format(size=BANDWIDTH_TEST_SIZE) if "{size}" in url else url
+            for url in BANDWIDTH_TEST_URLS]
     best_speed = 0
     for url in urls:
-        for _ in range(3):
+        for _ in range(2):
             try:
                 resp = session.get(url, timeout=BANDWIDTH_TIMEOUT, stream=True, verify=False)
                 if resp.status_code == 200:
@@ -398,7 +434,7 @@ def enrich_with_region(collected):
                     ip, {"country": "未知", "regionName": "", "city": "", "isp": ""}
                 )
         if i + GEO_BATCH_LIMIT < len(ips):
-            time.sleep(1.5)
+            time.sleep(2.0)
     return region_map
 
 
@@ -452,7 +488,7 @@ def pick_priority_batch(zip_pref_pool, zip_other_pool, cidr_pool, seen_ips, batc
 
 # ===== 主程序 =====
 def main():
-    parser = argparse.ArgumentParser(description="CFIPS 优选 IP 采集器（含 CF 反代验证 + 地区查询）")
+    parser = argparse.ArgumentParser(description="CFIPS 优选 IP 采集器（含 CF 反代验证 + EIV 检测 + 地区查询）")
     parser.add_argument("--cidr", nargs="+", default=None)
     parser.add_argument("--sample", type=int, default=0)
     parser.add_argument("--workers", type=int, default=MAX_WORKERS)
@@ -464,7 +500,7 @@ def main():
     parser.add_argument("--no-zip-cm", action="store_true")
     parser.add_argument("--no-region", action="store_true", help="跳过地区查询")
     parser.add_argument("--no-cf-verify", action="store_true",
-                        help="跳过 CF 反代多信号验证，仅用 http 400 判断")
+                        help="跳过 CF 多信号验证，仅用 http 400 判断（不检测 EIV）")
     args = parser.parse_args()
 
     start = time.time()
@@ -496,13 +532,14 @@ def main():
 
     cidr_summary = " + ".join(cidrs[:5]) + (f" ... 共 {len(cidrs)} 个" if len(cidrs) > 5 else "")
     print("=" * 60)
-    print("CFIPS 优选 IP 采集器（CF 反代验证 + 地区查询）")
+    print("CFIPS 优选 IP 采集器（CF 反代验证 + EIV 检测 + 地区查询）")
     print(f"CIDR 来源: {'手动指定' if args.cidr else 'Cloudflare 官方 ips-v4'}")
     print(f"CIDR 摘要: {cidr_summary}")
     print(f"Senflare 源: {'禁用' if args.no_zip_cm else args.zip_cm_url}")
     print(f"Senflare 池: HK/JP/SG={len(zip_pref_pool)} | 其它={len(zip_other_pool)} | CIDR={len(cidr_pool)}")
     print("抽取策略: Senflare[HK/JP/SG] → Senflare[其它] → CIDR")
-    print(f"CF 反代验证: {'跳过（仅 http 400）' if args.no_cf_verify else '多信号组合（trace / SNI / 证书）'}")
+    print(f"CF 反代验证: {'跳过（仅 http 400）' if args.no_cf_verify else '多信号 + EIV 检测'}")
+    print(f"带宽测速源: {BANDWIDTH_TEST_URLS}")
     print(f"总候选: {total_candidates} | 目标: {target} 个优选 IP")
     print("=" * 60)
 
@@ -535,15 +572,19 @@ def main():
 
         # ===== 阶段 1：CF 反代验证 =====
         if args.no_cf_verify:
-            logger.info(f"  🌐 HTTP 400 过滤（http://ip:443，快速模式）...")
+            logger.info(f"  🌐 HTTP 400 过滤（http://ip:443，快速模式，不检测 EIV）...")
             ips_cf = []
+
             def _chk(ip):
                 try:
-                    r = session.request("HEAD", f"http://{ip}:443/",
-                                        timeout=HTTP_TIMEOUT, allow_redirects=False, verify=False)
+                    r = session.request(
+                        "HEAD", f"http://{ip}:443/",
+                        timeout=HTTP_TIMEOUT, allow_redirects=False, verify=False,
+                    )
                     return r.status_code == 400
                 except Exception:
                     return False
+
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = {pool.submit(_chk, ip): ip for ip in batch_ips}
                 for f in as_completed(futures):
@@ -554,7 +595,7 @@ def main():
                         pass
             logger.info(f"✅ HTTP 400 过滤: {len(batch_ips)} → {len(ips_cf)} 个 IP")
         else:
-            logger.info(f"  🛡️ CF 反代验证（http 400 + /cdn-cgi/trace + SNI + 证书）...")
+            logger.info(f"  🛡️ CF 反代验证（http 400 + trace + SNI + 证书 + EIV 检测）...")
             ips_cf = filter_cf_ips(batch_ips, max_workers)
 
         if not ips_cf:
