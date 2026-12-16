@@ -4,15 +4,17 @@
 CFIPS 优选 IP 采集器（CIDR 扫描版 - 步骤 1/2）
 ================================================
 抽取优先级：Senflare 源 HK/JP/SG → Senflare 源其它 → CIDR 池。
-阶段1：CF 反代验证（多信号 + EIV 检测）→ 阶段2：TCP → 阶段3：延迟 → 阶段4：带宽
+阶段1：ASN 黑名单过滤 + CF 反代验证（多信号 + EIV 检测）
+→ 阶段2：TCP → 阶段3：延迟 → 阶段4：带宽
 采集完成后自动查询 IP 地理位置。
 
 用法：
   python generate_ips.py                    # 自动从 cloudflare.com/ips-v4 获取 CIDR
   python generate_ips.py --cidr 104.26.0.0/20
   python generate_ips.py --no-zip-cm
-  python generate_ips.py --no-cf-verify     # 跳过 CF 多信号验证，仅用 http 400
+  python generate_ips.py --no-cf-verify     # 跳过 CF 多信号验证
   python generate_ips.py --no-region        # 跳过地区查询
+  python generate_ips.py --no-asn-filter    # 禁用 ASN 黑名单过滤
 """
 
 import os
@@ -45,7 +47,6 @@ TCP_TIMEOUT = 3
 MAX_WORKERS = 200
 BATCH_SIZE = 500
 
-# ===== 带宽测速源（改用更稳定的公共 CDN，避免 speed.cloudflare.com 403）=====
 BANDWIDTH_TEST_URLS = [
     "https://cachefly.cachefly.net/10mb.test",
     "https://speedtest.tele2.net/10MB.zip",
@@ -66,6 +67,20 @@ GEO_API_URL = "http://ip-api.com/batch?lang=zh-CN"
 GEO_BATCH_LIMIT = 100
 GEO_TIMEOUT = 15
 
+# ===================================================================
+# ASN 黑名单（可自行增删）
+# 已知高频触发 EIV 1034 的 ASN：
+#   AS64267 - Sprious LLC（用户反馈的 139.180.195.6 所在 ASN）
+#   AS209242 - GoDaddy（社区反馈的 1034 案例）
+#   AS54252 - SP-NYJ / Sprious LLC（Sprious 关联 ASN）
+# ===================================================================
+BLOCKED_ASNS = {
+    "AS64267",   # Sprious LLC - 高发 EIV 1034
+    "AS54252",   # Sprious LLC 关联 ASN
+    "AS209242",  # GoDaddy - 社区确认 1034 案例
+    # 在此继续添加你观察到的其他 ASN，格式 "AS12345"
+}
+
 # ===== EIV 错误码 =====
 EIV_ERROR_CODES = ("error=1034", "error=1020")
 
@@ -77,6 +92,73 @@ session.headers.update({
 adapter = requests.adapters.HTTPAdapter(pool_connections=50, pool_maxsize=100, max_retries=2)
 session.mount('http://', adapter)
 session.mount('https://', adapter)
+
+
+# ===== ASN 查询（ip-api.com 单 IP 接口）=====
+def fetch_asn(ip):
+    """
+    查询单个 IP 的 ASN。
+    使用 ip-api.com 的 /json/{ip} 接口，返回字段 as 如 "AS64267 Sprious LLC"。
+    提取 ASN 编号部分（如 "AS64267"）返回；失败返回 None。
+    """
+    try:
+        resp = session.get(
+            f"http://ip-api.com/json/{ip}?fields=as",
+            timeout=5,
+            verify=False,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            as_str = data.get("as", "")
+            if as_str:
+                # 格式为 "AS64267 Sprious LLC"，取第一段
+                asn = as_str.split(" ", 1)[0].strip().upper()
+                if asn.startswith("AS"):
+                    return asn
+    except Exception:
+        pass
+    return None
+
+
+def filter_blocked_asn(ips, max_workers=MAX_WORKERS):
+    """
+    并发查询 IP 的 ASN，过滤掉 BLOCKED_ASNS 中的 ASN。
+    返回 (filtered_ips, blocked_count, asn_stats)
+    """
+    if not BLOCKED_ASNS:
+        return ips, 0, {}
+
+    kept = []
+    blocked = 0
+    asn_stats = {}
+    total = len(ips)
+    done = 0
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, 50)) as pool:
+        futures = {pool.submit(fetch_asn, ip): ip for ip in ips}
+        for f in as_completed(futures):
+            done += 1
+            ip = futures[f]
+            try:
+                asn = f.result()
+                if asn and asn in BLOCKED_ASNS:
+                    blocked += 1
+                    asn_stats[asn] = asn_stats.get(asn, 0) + 1
+                    logger.info(f"    🚫 跳过 {ip}（ASN={asn} 在黑名单中）")
+                else:
+                    kept.append(ip)
+                    if asn:
+                        asn_stats[asn] = asn_stats.get(asn, 0) + 1
+            except Exception:
+                kept.append(ip)  # 查询失败时保守放行
+            if done % 50 == 0:
+                logger.info(f"    ASN 查询进度: {done}/{total}（已过滤 {blocked} 个）")
+
+    logger.info(f"✅ ASN 黑名单过滤: {total} → {len(kept)} 个 IP（过滤 {blocked} 个）")
+    if blocked:
+        blocked_detail = ", ".join(f"{k}={v}" for k, v in sorted(asn_stats.items()) if k in BLOCKED_ASNS)
+        logger.info(f"  🚫 被过滤 ASN: {blocked_detail}")
+    return kept, blocked, asn_stats
 
 
 # ===== 动态获取 Cloudflare CIDR =====
@@ -171,28 +253,12 @@ def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
 
 
 # ===================================================================
-# 阶段 1：CF 反代验证（多信号组合 + EIV 检测）
+# 阶段 1：CF 反代验证（多信号 + EIV 检测）
 # ===================================================================
 def check_cf_proxy(ip):
     """
     多信号验证 IP 是否反代 Cloudflare，并过滤 EIV 受限 IP。
-
-    强信号（任一即通过）：
-      - cdn_cgi_trace: /cdn-cgi/trace 返回正常 trace（且不含 EIV 错误码）
-
-    中信号组合（必须 http_400 + 至少 1 个其他中信号）：
-      - http_400:                http://ip:443 返回 400
-      - https_no_sni_400/403:    https://ip/ 无有效域名 SNI 返回 400/403
-      - tls_no_sni_fail:         https://ip/ TLS 握手失败
-      - cert_cloudflare:         TLS 证书包含 cloudflare 特征
-
-    EIV 拦截（直接拒绝）：
-      - trace 内容包含 error=1034 / error=1020
-      - https://ip/ 响应体包含 1034 / 1020 错误标识
-
-    返回 (is_cf: bool, signals: list[str])
     """
-    # 1) 快速筛选：http://ip:443 必须返回 400
     try:
         resp = session.request(
             "HEAD", f"http://{ip}:443/",
@@ -206,31 +272,27 @@ def check_cf_proxy(ip):
     signals = ["http_400"]
     medium_score = 1
 
-    # 2) 强信号：/cdn-cgi/trace（含 EIV 检测）
     try:
         resp = session.get(
             f"https://{ip}/cdn-cgi/trace",
             timeout=HTTP_TIMEOUT, verify=False, allow_redirects=False,
         )
         text = resp.text or ""
-        # EIV 检测：优先检查
         for code in EIV_ERROR_CODES:
             if code in text:
                 return False, [f"eiv_{code.split('=')[1]}"]
         if resp.status_code == 200 and "colo=" in text and "ip=" in text:
             signals.append("cdn_cgi_trace")
-            return True, signals  # 强信号直接通过
+            return True, signals
     except Exception:
         pass
 
-    # 3) 中信号：https://ip/ 无有效域名 SNI 的行为
     try:
         resp = session.get(
             f"https://{ip}/",
             timeout=HTTP_TIMEOUT, verify=False, allow_redirects=False,
         )
         body = resp.text or ""
-        # 再次 EIV 检测
         for code in ("1034", "1020"):
             if f"error {code}" in body.lower() or f'"code":{code}' in body:
                 return False, [f"eiv_{code}"]
@@ -244,7 +306,6 @@ def check_cf_proxy(ip):
     except Exception:
         pass
 
-    # 4) 中信号：证书检查（仅当其他信号不足时）
     if medium_score < 2:
         try:
             ctx = ssl.create_default_context()
@@ -283,7 +344,6 @@ def filter_cf_ips(ips, max_workers=MAX_WORKERS):
                         for s in signals:
                             signal_stats[s] = signal_stats.get(s, 0) + 1
                     else:
-                        # 统计 EIV 拦截
                         if any(s.startswith("eiv_") for s in signals):
                             eiv_blocked += 1
                             for s in signals:
@@ -488,7 +548,7 @@ def pick_priority_batch(zip_pref_pool, zip_other_pool, cidr_pool, seen_ips, batc
 
 # ===== 主程序 =====
 def main():
-    parser = argparse.ArgumentParser(description="CFIPS 优选 IP 采集器（含 CF 反代验证 + EIV 检测 + 地区查询）")
+    parser = argparse.ArgumentParser(description="CFIPS 优选 IP 采集器（ASN 黑名单 + CF 反代验证 + EIV 检测）")
     parser.add_argument("--cidr", nargs="+", default=None)
     parser.add_argument("--sample", type=int, default=0)
     parser.add_argument("--workers", type=int, default=MAX_WORKERS)
@@ -500,7 +560,9 @@ def main():
     parser.add_argument("--no-zip-cm", action="store_true")
     parser.add_argument("--no-region", action="store_true", help="跳过地区查询")
     parser.add_argument("--no-cf-verify", action="store_true",
-                        help="跳过 CF 多信号验证，仅用 http 400 判断（不检测 EIV）")
+                        help="跳过 CF 多信号验证，仅用 http 400（不检测 EIV）")
+    parser.add_argument("--no-asn-filter", action="store_true",
+                        help="禁用 ASN 黑名单过滤")
     args = parser.parse_args()
 
     start = time.time()
@@ -529,17 +591,18 @@ def main():
 
     round_num, collected, seen_ips = 0, [], set()
     cnt_pref = cnt_other = cnt_cidr = 0
+    total_asn_blocked = 0
 
     cidr_summary = " + ".join(cidrs[:5]) + (f" ... 共 {len(cidrs)} 个" if len(cidrs) > 5 else "")
     print("=" * 60)
-    print("CFIPS 优选 IP 采集器（CF 反代验证 + EIV 检测 + 地区查询）")
+    print("CFIPS 优选 IP 采集器（ASN 黑名单 + CF 反代验证 + EIV 检测）")
     print(f"CIDR 来源: {'手动指定' if args.cidr else 'Cloudflare 官方 ips-v4'}")
     print(f"CIDR 摘要: {cidr_summary}")
     print(f"Senflare 源: {'禁用' if args.no_zip_cm else args.zip_cm_url}")
     print(f"Senflare 池: HK/JP/SG={len(zip_pref_pool)} | 其它={len(zip_other_pool)} | CIDR={len(cidr_pool)}")
     print("抽取策略: Senflare[HK/JP/SG] → Senflare[其它] → CIDR")
+    print(f"ASN 黑名单: {'禁用' if args.no_asn_filter else ', '.join(sorted(BLOCKED_ASNS)) or '空'}")
     print(f"CF 反代验证: {'跳过（仅 http 400）' if args.no_cf_verify else '多信号 + EIV 检测'}")
-    print(f"带宽测速源: {BANDWIDTH_TEST_URLS}")
     print(f"总候选: {total_candidates} | 目标: {target} 个优选 IP")
     print("=" * 60)
 
@@ -570,9 +633,18 @@ def main():
             f"剩余 HK/JP/SG={pref_rem - from_pref}，累计 {len(collected)}/{target}"
         )
 
+        # ===== 阶段 0：ASN 黑名单过滤 =====
+        if not args.no_asn_filter and BLOCKED_ASNS:
+            logger.info(f"  🚫 ASN 黑名单过滤（黑名单: {', '.join(sorted(BLOCKED_ASNS))}）...")
+            batch_ips, blocked_this_round, _ = filter_blocked_asn(batch_ips, max_workers)
+            total_asn_blocked += blocked_this_round
+            if not batch_ips:
+                logger.info(f"  ⏭️ 本轮所有 IP 均被 ASN 黑名单过滤，继续下一轮")
+                continue
+
         # ===== 阶段 1：CF 反代验证 =====
         if args.no_cf_verify:
-            logger.info(f"  🌐 HTTP 400 过滤（http://ip:443，快速模式，不检测 EIV）...")
+            logger.info(f"  🌐 HTTP 400 过滤（http://ip:443，快速模式）...")
             ips_cf = []
 
             def _chk(ip):
@@ -660,6 +732,7 @@ def main():
     print(f"✅ 完成！共 {len(collected)} 个优选 IP，耗时 {elapsed}s")
     print(f"  测试轮次: {round_num} | 累计测试: {len(seen_ips)} 个 "
           f"(HK/JP/SG {cnt_pref} / 其它 {cnt_other} / cidr {cnt_cidr})")
+    print(f"  ASN 黑名单累计过滤: {total_asn_blocked} 个 IP")
     print("📄 输出: generated_ips.txt, IPlist.txt, IPlist-Pro.txt, Ranking.txt")
     print(f"{'='*60}")
 
