@@ -8,7 +8,7 @@ CFIPS 优选 IP 采集器（CIDR 扫描版 - 步骤 1/2）
 同时支持从 zip.cm.edu.kg/all.txt 拉取端口 443 的 IP。
 
 抽取优先级：zip 源 HK/JP/SG 地区 → zip 源其他地区 → CIDR 池。
-最终结果会附带 IP 地理信息（国家/地区）。
+地区信息仅在控制台输出，输出文件保持「一行一个 IP」格式。
 
 用法：
   python generate_ips.py                    # 自动从 cloudflare.com/ips-v4 获取 CIDR
@@ -16,7 +16,7 @@ CFIPS 优选 IP 采集器（CIDR 扫描版 - 步骤 1/2）
   python generate_ips.py --cidr 104.26.0.0/16 162.159.0.0/16   # 多个 CIDR（覆盖自动获取）
   python generate_ips.py --cidr 104.26.0.0/16 --workers 100 --http-timeout 5
   python generate_ips.py --no-zip-cm        # 禁用 zip.cm 源，仅用 CIDR
-  python generate_ips.py --skip-geo         # 跳过地理位置查询
+  python generate_ips.py --skip-geo         # 跳过地理位置查询（控制台不显示地区）
 """
 
 import os
@@ -61,7 +61,7 @@ ZIP_CM_URL = "https://raw.githubusercontent.com/YiMing918/ym-cfip/main/data/rela
 # 优先地区关键词（location 中任意位置包含其中之一即视为优先地区）
 PREFERRED_KEYWORDS = ("HK", "HKG", "JP", "JPN", "SG", "SGP", "KR", "TW", "SINGAPORE", "US")
 
-# ===== 新增：地理查询配置（ip-api.com 批量接口）=====
+# ===== 地理查询配置（ip-api.com 批量接口，仅用于控制台展示）=====
 IP_API_BATCH_URL = "http://ip-api.com/batch"
 IP_API_FIELDS = "status,query,country,countryCode,regionName,city"
 GEO_BATCH_SIZE = 100   # ip-api.com /batch 单次最多 100 个 IP
@@ -322,7 +322,7 @@ def calculate_score(delay, bandwidth):
     return round(delay_score + bw_score + base_score, 1)
 
 
-# ===== 新增：批量查询 IP 地理信息（ip-api.com /batch，单次最多 100 个）=====
+# ===== 批量查询 IP 地理信息（仅用于控制台展示，不写入文件）=====
 def batch_geo_lookup(ips, batch_size=GEO_BATCH_SIZE):
     """
     批量查询 IP 地理信息。
@@ -367,7 +367,7 @@ def batch_geo_lookup(ips, batch_size=GEO_BATCH_SIZE):
 
 
 def _geo_brief(geo_map, ip):
-    """返回形如 'US/California' 的简短地区描述"""
+    """返回形如 'US/California' 的简短地区描述（仅用于控制台打印）"""
     g = geo_map.get(ip, {})
     cc = g.get("countryCode", "")
     region = g.get("region", "")
@@ -381,48 +381,18 @@ def _geo_brief(geo_map, ip):
     return "未知"
 
 
-# ===== 保存结果（新增 geo_map 参数，输出中带上地区）=====
-def _save_results(collected, output_dir, geo_map=None):
+# ===== 保存结果（保持原有「一行一个 IP」格式，不带地区后缀）=====
+def _save_results(collected, output_dir):
     os.makedirs(output_dir, exist_ok=True)
-    geo_map = geo_map or {}
-
     with open(os.path.join(output_dir, 'IPlist.txt'), 'w') as f:
         for ip, _, _, _ in collected:
-            g = geo_map.get(ip, {})
-            cc = g.get("countryCode", "")
-            region = g.get("region", "")
-            if cc and region:
-                f.write(f"{ip}#{cc}-{region}\n")
-            elif cc:
-                f.write(f"{ip}#{cc}\n")
-            else:
-                f.write(f"{ip}\n")
-
+            f.write(f"{ip}\n")
     with open(os.path.join(output_dir, 'IPlist-Pro.txt'), 'w') as f:
         for ip, _, _, _ in collected:
-            g = geo_map.get(ip, {})
-            cc = g.get("countryCode", "")
-            region = g.get("region", "")
-            if cc and region:
-                f.write(f"{ip}#{cc}-{region}\n")
-            elif cc:
-                f.write(f"{ip}#{cc}\n")
-            else:
-                f.write(f"{ip}\n")
-
+            f.write(f"{ip}\n")
     with open(os.path.join(output_dir, 'Ranking.txt'), 'w') as f:
         for i, (ip, delay, bw, score) in enumerate(collected, 1):
-            g = geo_map.get(ip, {})
-            country = g.get("country", "")
-            region = g.get("region", "")
-            city = g.get("city", "")
-            geo_parts = [p for p in (country, region, city) if p]
-            geo_str = "/".join(geo_parts) if geo_parts else "未知"
-            f.write(
-                f"[{i}/{len(collected)}] {ip} 地区={geo_str} "
-                f"延迟={delay}ms 带宽={bw:.2f}Mbps 评分={score}\n"
-            )
-
+            f.write(f"[{i}/{len(collected)}] {ip} 延迟={delay}ms 带宽={bw:.2f}Mbps 评分={score}\n")
     with open(os.path.join(output_dir, 'generated_ips.txt'), 'w') as f:
         for ip, _, _, _ in collected:
             f.write(f"{ip}\n")
@@ -471,9 +441,8 @@ def main():
                         help=f"zip.cm IP 列表 URL（默认 {ZIP_CM_URL}）")
     parser.add_argument("--no-zip-cm", action="store_true",
                         help="禁用从 zip.cm.edu.kg/all.txt 获取 IP")
-    # ===== 新增：地理查询开关 =====
     parser.add_argument("--skip-geo", action="store_true",
-                        help="跳过地理位置查询（不输出地区信息）")
+                        help="跳过地理位置查询（控制台不显示地区）")
     args = parser.parse_args()
 
     start = time.time()
@@ -521,7 +490,7 @@ def main():
     print(f"zip.cm 源: {'禁用' if args.no_zip_cm else args.zip_cm_url}")
     print(f"zip 池: HK/JP/SG={len(zip_pref_pool)} | 其它={len(zip_other_pool)} | CIDR={len(cidr_pool)}")
     print(f"抽取策略: zip[HK/JP/SG] → zip[其它] → CIDR")
-    print(f"地理查询: {'禁用' if args.skip_geo else IP_API_BATCH_URL}")
+    print(f"地理查询: {'禁用' if args.skip_geo else IP_API_BATCH_URL + '（仅控制台展示）'}")
     print(f"总候选: {total_candidates}")
     print(f"目标: 随机抽取直到获得 {target} 个有延迟+带宽的 IP")
     print("=" * 60)
@@ -594,31 +563,31 @@ def main():
                 deduped.append(item)
         collected = deduped
 
-        _save_results(collected, args.output_dir, geo_map)
+        _save_results(collected, args.output_dir)
         logger.info(f"  📊 第 {round_num} 轮结束：累计 {len(collected)}/{target} 个优选 IP")
 
     collected.sort(key=lambda x: x[3], reverse=True)
     collected = collected[:target]
 
-    # ===== 新增：查询最终 IP 的地理位置 =====
+    # ===== 查询最终 IP 的地理位置（仅用于控制台展示）=====
     if collected and not args.skip_geo:
-        logger.info(f"🌍 查询 {len(collected)} 个 IP 的地理位置...")
+        logger.info(f"🌍 查询 {len(collected)} 个 IP 的地理位置（仅控制台展示）...")
         geo_map = batch_geo_lookup([ip for ip, _, _, _ in collected])
         logger.info(f"✅ 地理信息查询完成：{len(geo_map)} 条")
 
-    _save_results(collected, args.output_dir, geo_map)
+    _save_results(collected, args.output_dir)
 
     elapsed = round(time.time() - start, 1)
     print(f"\n{'='*60}")
     print(f"✅ 完成！共 {len(collected)} 个优选 IP，耗时 {elapsed}s")
     print(f"  测试轮次: {round_num} | 累计测试: {len(seen_ips)} 个 IP"
           f"（HK/JP/SG {cnt_pref} / zip其它 {cnt_other} / cidr {cnt_cidr}）")
-    print(f"📄 输出文件: generated_ips.txt, IPlist.txt, IPlist-Pro.txt, Ranking.txt")
+    print(f"📄 输出文件: generated_ips.txt, IPlist.txt, IPlist-Pro.txt, Ranking.txt（均为一行一个 IP）")
     print(f"{'='*60}")
 
-    # ===== 新增：控制台打印最终排名（含地区）=====
+    # ===== 控制台打印最终排名（含地区）=====
     if collected:
-        print("\n🏆 最终优选 IP（含地区）:")
+        print("\n🏆 最终优选 IP（含地区，仅控制台展示）:")
         for i, (ip, delay, bw, score) in enumerate(collected, 1):
             print(
                 f"  [{i:>2}/{len(collected)}] {ip:<16} "
