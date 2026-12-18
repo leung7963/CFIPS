@@ -436,7 +436,7 @@ def main():
     parser.add_argument("--http-timeout", type=float, default=HTTP_TIMEOUT, help=f"HTTP 超时秒数（默认 {HTTP_TIMEOUT}）")
     parser.add_argument("--skip-bandwidth", action="store_true", help="跳过带宽测试")
     parser.add_argument("--output-dir", default=".", help="输出目录")
-    parser.add_argument("--target-count", type=int, default=16, help="目标优选 IP 数量（默认 16）")
+    parser.add_argument("--target-count", type=int, default=100, help="目标优选 IP 数量（默认 16）")
     parser.add_argument("--zip-cm-url", default=ZIP_CM_URL,
                         help=f"zip.cm IP 列表 URL（默认 {ZIP_CM_URL}）")
     parser.add_argument("--no-zip-cm", action="store_true",
