@@ -57,7 +57,7 @@ BANDWIDTH_TIMEOUT = 15
 LATENCY_FILTER_PCT = 30
 
 # ===== zip.cm 源配置 =====
-ZIP_CM_URL = "https://raw.githubusercontent.com/YiMing918/ym-cfip/main/data/all.txt"
+ZIP_CM_URL = "https://zip.cm.edu.kg/all.txt"
 # 优先地区关键词（location 中任意位置包含其中之一即视为优先地区）
 PREFERRED_KEYWORDS = ("HK", "HKG", "JP", "JPN", "SG", "SGP", "KR", "TW", "SINGAPORE")
 
