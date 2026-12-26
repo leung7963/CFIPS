@@ -59,7 +59,7 @@ LATENCY_FILTER_PCT = 30
 # ===== zip.cm 源配置 =====
 ZIP_CM_URL = "https://raw.githubusercontent.com/YiMing918/ym-cfip/main/data/all.txt"
 # 优先地区关键词（location 中任意位置包含其中之一即视为优先地区）
-PREFERRED_KEYWORDS = ("HK", "HKG", "JP", "JPN", "SG", "SGP", "KR", "TW", "SINGAPORE", "US")
+PREFERRED_KEYWORDS = ("HK", "HKG", "JP", "JPN", "SG", "SGP", "KR", "TW", "SINGAPORE")
 
 # ===== 地理查询配置（ip-api.com 批量接口，仅用于控制台展示）=====
 IP_API_BATCH_URL = "http://ip-api.com/batch"
