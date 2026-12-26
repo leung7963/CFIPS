@@ -1,22 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-CFIPS 优选 IP 采集器（CIDR 扫描版 - 步骤 1/2）
-================================================
-从 Cloudflare 官方 ips-v4 动态获取 CIDR → 生成 IP → HTTP 400 过滤（http://ip:443）
-→ 并发测速 → 输出排序结果。
-同时支持从 zip.cm.edu.kg/all.txt 拉取端口 443 的 IP。
-
-抽取优先级：zip 源 HK/JP/SG 地区 → zip 源其他地区 → CIDR 池。
-地区信息仅在控制台输出，输出文件保持「一行一个 IP」格式。
+CFIPS 优选 IP 采集器（CIDR 扫描版 - API 地区校准）
+==================================================
+从 Cloudflare 官方 ips-v4 获取 CIDR → 生成 IP → HTTP 400 过滤 → 并发测速。
+同时从 zip.cm.edu.kg/all.txt 拉取端口 443 的 IP。
+地区信息以 ip-api.com 批量查询结果为准，HK / JP / SG 优先抽取。
+输出文件保持「一行一个 IP」格式。
 
 用法：
-  python generate_ips.py                    # 自动从 cloudflare.com/ips-v4 获取 CIDR
-  python generate_ips.py --cidr 104.26.0.0/20   # 自定义单个 CIDR（覆盖自动获取）
-  python generate_ips.py --cidr 104.26.0.0/16 162.159.0.0/16   # 多个 CIDR（覆盖自动获取）
-  python generate_ips.py --cidr 104.26.0.0/16 --workers 100 --http-timeout 5
-  python generate_ips.py --no-zip-cm        # 禁用 zip.cm 源，仅用 CIDR
-  python generate_ips.py --skip-geo         # 跳过地理位置查询（控制台不显示地区）
+  python generate_ips.py                    # 自动获取 CIDR + zip.cm
+  python generate_ips.py --cidr 104.26.0.0/20
+  python generate_ips.py --no-zip-cm        # 仅用 CIDR
+  python generate_ips.py --skip-geo         # 跳过 API 地区查询
 """
 
 import os
@@ -42,8 +38,7 @@ logger = logging.getLogger(__name__)
 
 # ===== 默认配置 =====
 CLOUDFLARE_IPS_V4_URL = "https://www.cloudflare.com/ips-v4/"
-FALLBACK_CIDRS = ["104.26.0.0/16"]  # 网络异常时的回退段
-TEST_URL = "https://speed.cloudflare.com"
+FALLBACK_CIDRS = ["104.26.0.0/16"]
 HTTP_TIMEOUT = 5
 TCP_TIMEOUT = 3
 MAX_WORKERS = 200
@@ -56,15 +51,16 @@ BANDWIDTH_TEST_SIZE = 5 * 1024 * 1024
 BANDWIDTH_TIMEOUT = 15
 LATENCY_FILTER_PCT = 30
 
-# ===== zip.cm 源配置 =====
+# ===== zip.cm 源配置（仅提取 IP，不再解析 location）=====
 ZIP_CM_URL = "https://zip.cm.edu.kg/all.txt"
-# 优先地区关键词（location 中任意位置包含其中之一即视为优先地区）
-PREFERRED_KEYWORDS = ("HK", "HKG", "JP", "JPN", "SG", "SGP", "KR", "TW", "SINGAPORE")
 
-# ===== 地理查询配置（ip-api.com 批量接口，仅用于控制台展示）=====
+# ===== 地理查询配置 =====
 IP_API_BATCH_URL = "http://ip-api.com/batch"
 IP_API_FIELDS = "status,query,country,countryCode,regionName,city"
-GEO_BATCH_SIZE = 100   # ip-api.com /batch 单次最多 100 个 IP
+GEO_BATCH_SIZE = 100          # ip-api.com /batch 单次上限 100
+GEO_BATCH_DELAY = 4.0         # 免费批量接口 15 次/分钟 → 约 4 秒/次
+PREFERRED_COUNTRY_CODES = {"HK", "JP", "SG"}
+MAX_GEO_LOOKUP = 3000         # 最多对多少个候选 IP 做地区查询（防止 CIDR 过大）
 
 # ===== 会话 =====
 session = requests.Session()
@@ -75,10 +71,12 @@ adapter = requests.adapters.HTTPAdapter(pool_connections=50, pool_maxsize=100, m
 session.mount('http://', adapter)
 session.mount('https://', adapter)
 
+# 全局地区缓存 {ip: {"countryCode":..., ...}}
+geo_cache = {}
+
 
 # ===== 动态获取 Cloudflare CIDR =====
 def fetch_cloudflare_cidrs():
-    """从 https://www.cloudflare.com/ips-v4/ 获取最新 CIDR 列表"""
     try:
         resp = session.get(CLOUDFLARE_IPS_V4_URL, timeout=10, verify=False)
         resp.raise_for_status()
@@ -99,77 +97,33 @@ def fetch_cloudflare_cidrs():
     return FALLBACK_CIDRS
 
 
-# ===== 地区判断：HK / JP / SG 优先（包含匹配，宽松） =====
-def is_preferred_region(location):
-    """
-    只要 location 字符串中任意位置包含 HK/JP/SG（或其常见变体）即视为优先地区。
-    兼容写法：
-      HK56 [Emilia中转] / HK-01 / hk / [HK中转] / HKG / JP Tokyo / SG/Singapore / Singapore ...
-    """
-    if not location:
-        return False
-    loc = location.upper()
-    return any(k in loc for k in PREFERRED_KEYWORDS)
-
-
-# ===== 从 zip.cm 获取 443 端口 IP（分离优先地区与其它地区）=====
+# ===== 从 zip.cm 获取 443 端口 IP（仅 IP，忽略 location）=====
 def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
-    """
-    从 zip.cm.edu.kg/all.txt 获取端口为 443 的 IP。
-    文件格式：每行 ip:port 或 ip:port#location
-    返回：(preferred_ips, other_ips)
-      - preferred_ips: location 属于 HK/JP/SG 的 IP
-      - other_ips:     其它地区 IP
-    """
-    preferred = []
-    others = []
+    """只提取端口为 443 的 IP，不解析 location 字段。"""
+    ips = []
     try:
         resp = session.get(url, timeout=15, verify=False)
         resp.raise_for_status()
         for line in resp.text.splitlines():
             line = line.strip()
-            if not line or line.startswith('#'):
+            if not line or line.startswith('#') or ':' not in line:
                 continue
-            if ':' not in line:
-                continue
-
-            # 只按第一个冒号切：左边 IP，右边 port#location
             ip_str, rest = line.split(':', 1)
             ip_str = ip_str.strip()
-
-            if '#' in rest:
-                port_val, location = rest.split('#', 1)
-            else:
-                port_val, location = rest, ""
-
-            if port_val.strip() != '443':
+            port = rest.split('#')[0].strip()
+            if port != '443':
                 continue
-
             try:
                 ipaddress.ip_address(ip_str)
             except ValueError:
                 logger.warning(f"  ⚠️ 跳过非法 IP: {ip_str}")
                 continue
-
-            if is_preferred_region(location):
-                preferred.append(ip_str)
-            else:
-                others.append(ip_str)
-
-        # 去重
-        preferred = list(dict.fromkeys(preferred))
-        others = list(dict.fromkeys(others))
-        # 从 others 剔除与 preferred 重复的
-        pref_set = set(preferred)
-        others = [ip for ip in others if ip not in pref_set]
-
-        logger.info(
-            f"✅ 从 {url} 获取到 {len(preferred) + len(others)} 个端口 443 的 IP "
-            f"(HK/JP/SG 优先: {len(preferred)} | 其它: {len(others)})"
-        )
+            ips.append(ip_str)
+        ips = list(dict.fromkeys(ips))
+        logger.info(f"✅ 从 {url} 获取到 {len(ips)} 个端口 443 的 IP（地区将由 API 校准）")
     except Exception as e:
         logger.error(f"❌ 获取 {url} 失败: {e}")
-    return preferred, others
+    return ips
 
 
 # ===== IP 生成 =====
@@ -182,13 +136,93 @@ def generate_ips_from_cidr(cidr, sample=0):
     return all_hosts
 
 
-# ===== 阶段 1：HTTP 状态码 400 过滤（请求 http://ip:443）=====
+# ===== 批量查询 IP 地理信息（带缓存 + 速率限制）=====
+def batch_geo_lookup(ips, batch_size=GEO_BATCH_SIZE):
+    """
+    批量查询地理信息，结果存入全局 geo_cache。
+    对已缓存的 IP 跳过查询。遵循 ip-api.com 免费批量接口的 15 次/分钟限制。
+    """
+    missing = [ip for ip in ips if ip not in geo_cache]
+    if not missing:
+        return {ip: geo_cache[ip] for ip in ips}
+
+    for i in range(0, len(missing), batch_size):
+        chunk = missing[i:i + batch_size]
+        payload = [{"query": ip, "fields": IP_API_FIELDS} for ip in chunk]
+        try:
+            resp = session.post(IP_API_BATCH_URL, json=payload, timeout=20)
+            resp.raise_for_status()
+            results = resp.json()
+            if isinstance(results, list):
+                for item in results:
+                    q = item.get("query", "")
+                    if item.get("status") == "success":
+                        geo_cache[q] = {
+                            "country": item.get("country", ""),
+                            "countryCode": item.get("countryCode", ""),
+                            "region": item.get("regionName", ""),
+                            "city": item.get("city", ""),
+                        }
+                    else:
+                        geo_cache[q] = {"country": "Unknown", "countryCode": "", "region": "", "city": ""}
+        except Exception as e:
+            logger.warning(f"  ⚠️ 地理查询批次失败（{len(chunk)} 个 IP）: {e}")
+        for ip in chunk:
+            geo_cache.setdefault(ip, {"country": "Unknown", "countryCode": "", "region": "", "city": ""})
+
+        # 遵循速率限制：除最后一批外，每批之间等待
+        if i + batch_size < len(missing):
+            time.sleep(GEO_BATCH_DELAY)
+
+    return {ip: geo_cache[ip] for ip in ips}
+
+
+def geo_partition(ips):
+    """
+    将 IP 列表按 API 查询结果划分为优先池（HK/JP/SG）和普通池。
+    如果候选数量超过 MAX_GEO_LOOKUP，只查询前 MAX_GEO_LOOKUP 个，其余归入普通池。
+    """
+    if not ips:
+        return [], []
+
+    to_query = ips[:MAX_GEO_LOOKUP]
+    if len(ips) > MAX_GEO_LOOKUP:
+        logger.info(f"  ℹ️ 候选 IP 超过 {MAX_GEO_LOOKUP}，仅对前 {MAX_GEO_LOOKUP} 个做地区查询")
+
+    geo_map = batch_geo_lookup(to_query)
+
+    preferred = []
+    others = []
+    for ip in ips:
+        g = geo_map.get(ip, {})
+        cc = g.get("countryCode", "")
+        if cc in PREFERRED_COUNTRY_CODES:
+            preferred.append(ip)
+        else:
+            others.append(ip)
+
+    logger.info(
+        f"  🌍 API 地区校准：优先(HK/JP/SG)={len(preferred)} | 其他={len(others)}"
+    )
+    return preferred, others
+
+
+def _geo_brief(geo_map, ip):
+    g = geo_map.get(ip, {})
+    cc = g.get("countryCode", "")
+    region = g.get("region", "")
+    country = g.get("country", "")
+    if cc and region:
+        return f"{cc}/{region}"
+    if cc:
+        return cc
+    if country:
+        return country
+    return "未知"
+
+
+# ===== 阶段 1：HTTP 状态码 400 过滤 =====
 def check_http_400(ip):
-    """
-    Cloudflare 节点的 443 端口是 HTTPS 端口，
-    用 http:// 明文请求访问该端口时，正常会返回 400 Bad Request。
-    以此作为「该 IP 的 443 端口是可用 Cloudflare 节点」的判据。
-    """
     try:
         resp = session.request(
             "HEAD",
@@ -322,66 +356,7 @@ def calculate_score(delay, bandwidth):
     return round(delay_score + bw_score + base_score, 1)
 
 
-# ===== 批量查询 IP 地理信息（仅用于控制台展示，不写入文件）=====
-def batch_geo_lookup(ips, batch_size=GEO_BATCH_SIZE):
-    """
-    批量查询 IP 地理信息。
-    返回 {ip: {"country": ..., "countryCode": ..., "region": ..., "city": ...}}
-    单个 IP 查询失败时填充 Unknown，不影响其它 IP。
-    """
-    geo_map = {}
-    if not ips:
-        return geo_map
-
-    for i in range(0, len(ips), batch_size):
-        chunk = ips[i:i + batch_size]
-        payload = [{"query": ip, "fields": IP_API_FIELDS} for ip in chunk]
-        try:
-            resp = session.post(IP_API_BATCH_URL, json=payload, timeout=15)
-            resp.raise_for_status()
-            results = resp.json()
-            if isinstance(results, list):
-                for item in results:
-                    q = item.get("query", "")
-                    if item.get("status") == "success":
-                        geo_map[q] = {
-                            "country": item.get("country", ""),
-                            "countryCode": item.get("countryCode", ""),
-                            "region": item.get("regionName", ""),
-                            "city": item.get("city", ""),
-                        }
-                    else:
-                        geo_map[q] = {"country": "Unknown", "countryCode": "", "region": "", "city": ""}
-        except Exception as e:
-            logger.warning(f"  ⚠️ 地理查询批次失败（{len(chunk)} 个 IP）: {e}")
-        # 兜底：未查到结果的 IP 填 Unknown
-        for ip in chunk:
-            geo_map.setdefault(
-                ip, {"country": "Unknown", "countryCode": "", "region": "", "city": ""}
-            )
-        # 避免触发 ip-api.com 免费限速（45次/分钟）
-        if i + batch_size < len(ips):
-            time.sleep(0.5)
-
-    return geo_map
-
-
-def _geo_brief(geo_map, ip):
-    """返回形如 'US/California' 的简短地区描述（仅用于控制台打印）"""
-    g = geo_map.get(ip, {})
-    cc = g.get("countryCode", "")
-    region = g.get("region", "")
-    country = g.get("country", "")
-    if cc and region:
-        return f"{cc}/{region}"
-    if cc:
-        return cc
-    if country:
-        return country
-    return "未知"
-
-
-# ===== 保存结果（保持原有「一行一个 IP」格式，不带地区后缀）=====
+# ===== 保存结果 =====
 def _save_results(collected, output_dir):
     os.makedirs(output_dir, exist_ok=True)
     with open(os.path.join(output_dir, 'IPlist.txt'), 'w') as f:
@@ -398,12 +373,8 @@ def _save_results(collected, output_dir):
             f.write(f"{ip}\n")
 
 
-# ===== 三级优先级抽取：zip[HK/JP/SG] → zip[其它] → cidr =====
-def pick_priority_batch(zip_pref_pool, zip_other_pool, cidr_pool, seen_ips, batch_size):
-    """
-    按三级优先级抽取：先 zip 优先地区 → 再 zip 其它地区 → 最后 cidr。
-    返回 (batch_ips, from_pref, from_zip_other, from_cidr)
-    """
+# ===== 按优先级抽取：优先池 → 普通池 =====
+def pick_priority_batch(preferred_pool, other_pool, seen_ips, batch_size):
     batch = []
     taken = set()
 
@@ -419,16 +390,14 @@ def pick_priority_batch(zip_pref_pool, zip_other_pool, cidr_pool, seen_ips, batc
         taken.update(picked)
         return n
 
-    n_pref = take(zip_pref_pool)
-    n_other = take(zip_other_pool)
-    n_cidr = take(cidr_pool)
-
-    return batch, n_pref, n_other, n_cidr
+    n_pref = take(preferred_pool)
+    n_other = take(other_pool)
+    return batch, n_pref, n_other
 
 
 # ===== 主程序 =====
 def main():
-    parser = argparse.ArgumentParser(description="CFIPS CIDR 扫描优选 IP 采集器（zip HK/JP/SG 优先）")
+    parser = argparse.ArgumentParser(description="CFIPS 优选 IP 采集器（API 地区校准）")
     parser.add_argument("--cidr", nargs="+", default=None,
                         help="手动指定 CIDR 段（不指定则自动从 cloudflare.com/ips-v4 获取）")
     parser.add_argument("--sample", type=int, default=0, help="从 CIDR 随机抽样 N 个 IP（0=全部）")
@@ -442,13 +411,12 @@ def main():
     parser.add_argument("--no-zip-cm", action="store_true",
                         help="禁用从 zip.cm.edu.kg/all.txt 获取 IP")
     parser.add_argument("--skip-geo", action="store_true",
-                        help="跳过地理位置查询（控制台不显示地区）")
+                        help="跳过 API 地区查询（将不区分优先地区）")
     args = parser.parse_args()
 
     start = time.time()
     target = args.target_count
     max_workers = args.workers
-    http_timeout = args.http_timeout
 
     # ===== CIDR 来源 =====
     if args.cidr:
@@ -460,82 +428,79 @@ def main():
     # ===== 生成 CIDR IP 池 =====
     cidr_pool = []
     for cidr in cidrs:
-        net = ipaddress.ip_network(cidr, strict=False)
-        cidr_pool.extend([str(ip) for ip in net.hosts()])
+        cidr_pool.extend(generate_ips_from_cidr(cidr, sample=args.sample))
     cidr_pool = list(dict.fromkeys(cidr_pool))
 
-    # ===== 获取 zip.cm 443 端口 IP 池（优先/其它 分离）=====
-    zip_pref_pool = []
-    zip_other_pool = []
+    # ===== 获取 zip.cm IP 池（仅 IP，不区分地区）=====
+    zip_ips = []
     if not args.no_zip_cm:
-        zip_pref_pool, zip_other_pool = fetch_ips_from_zip_cm(args.zip_cm_url)
+        zip_ips = fetch_ips_from_zip_cm(args.zip_cm_url)
 
-    # ===== 去重：zip 池中的 IP 从 CIDR 池剔除 =====
-    zip_set = set(zip_pref_pool) | set(zip_other_pool)
-    cidr_pool = [ip for ip in cidr_pool if ip not in zip_set]
+    # ===== 合并候选池，去重 =====
+    all_candidates = list(dict.fromkeys(zip_ips + cidr_pool))
+    if not all_candidates:
+        logger.error("❌ 候选池为空，请检查 CIDR 或 zip.cm 源")
+        sys.exit(1)
 
-    total_candidates = len(zip_pref_pool) + len(zip_other_pool) + len(cidr_pool)
+    logger.info(f"📦 总候选 IP（去重后）: {len(all_candidates)}")
+
+    # ===== API 地区校准 → 划分优先池 / 普通池 =====
+    preferred_pool, other_pool = [], []
+    if args.skip_geo:
+        logger.info("⏭️ 跳过 API 地区查询，所有 IP 归入普通池")
+        other_pool = all_candidates
+    else:
+        logger.info(f"🌍 开始 API 地区校准（最多查询 {MAX_GEO_LOOKUP} 个 IP，间隔 {GEO_BATCH_DELAY}s）...")
+        preferred_pool, other_pool = geo_partition(all_candidates)
+
+    print("=" * 60)
+    print("CFIPS 优选 IP 采集器（API 地区校准）")
+    print(f"CIDR 来源: {'手动指定' if args.cidr else 'Cloudflare 官方 ips-v4'}")
+    print(f"zip.cm 源: {'禁用' if args.no_zip_cm else args.zip_cm_url}")
+    print(f"候选池: 优先(HK/JP/SG)={len(preferred_pool)} | 其他={len(other_pool)}")
+    print(f"抽取策略: 优先池 → 普通池（地区以 API 为准）")
+    print(f"目标: 收集 {target} 个有延迟+带宽的 IP")
+    print("=" * 60)
 
     round_num = 0
     collected = []
     seen_ips = set()
-    cnt_pref = cnt_other = cnt_cidr = 0
-    geo_map = {}
-
-    cidr_summary = " + ".join(cidrs[:5]) + (f" ... 共 {len(cidrs)} 个" if len(cidrs) > 5 else "")
-    print("=" * 60)
-    print(f"CFIPS CIDR 扫描优选 IP 采集器（zip HK/JP/SG 优先）")
-    print(f"CIDR 来源: {'手动指定' if args.cidr else 'Cloudflare 官方 ips-v4'}")
-    print(f"CIDR 摘要: {cidr_summary}")
-    print(f"zip.cm 源: {'禁用' if args.no_zip_cm else args.zip_cm_url}")
-    print(f"zip 池: HK/JP/SG={len(zip_pref_pool)} | 其它={len(zip_other_pool)} | CIDR={len(cidr_pool)}")
-    print(f"抽取策略: zip[HK/JP/SG] → zip[其它] → CIDR")
-    print(f"地理查询: {'禁用' if args.skip_geo else IP_API_BATCH_URL + '（仅控制台展示）'}")
-    print(f"总候选: {total_candidates}")
-    print(f"目标: 随机抽取直到获得 {target} 个有延迟+带宽的 IP")
-    print("=" * 60)
+    cnt_pref = cnt_other = 0
 
     while len(collected) < target:
         round_num += 1
-
-        pref_rem = len([ip for ip in zip_pref_pool if ip not in seen_ips])
-        other_rem = len([ip for ip in zip_other_pool if ip not in seen_ips])
-        cidr_rem = len([ip for ip in cidr_pool if ip not in seen_ips])
-        total_rem = pref_rem + other_rem + cidr_rem
-
+        pref_rem = len([ip for ip in preferred_pool if ip not in seen_ips])
+        other_rem = len([ip for ip in other_pool if ip not in seen_ips])
+        total_rem = pref_rem + other_rem
         if total_rem == 0:
-            logger.error(f"❌ 候选池中所有 IP 已测试完毕，仍差 {target - len(collected)} 个")
+            logger.error(f"❌ 候选池已测试完毕，仍差 {target - len(collected)} 个")
             break
 
         batch_size = min(max(target * 3, 50), total_rem)
-        batch_ips, from_pref, from_other, from_cidr = pick_priority_batch(
-            zip_pref_pool, zip_other_pool, cidr_pool, seen_ips, batch_size
+        batch_ips, from_pref, from_other = pick_priority_batch(
+            preferred_pool, other_pool, seen_ips, batch_size
         )
         if not batch_ips:
-            logger.error(f"❌ 无法抽取更多 IP，仍差 {target - len(collected)} 个")
+            logger.error(f"❌ 无法抽取更多 IP")
             break
 
         seen_ips.update(batch_ips)
         cnt_pref += from_pref
         cnt_other += from_other
-        cnt_cidr += from_cidr
-
         logger.info(
             f"\n🔄 第 {round_num} 轮：抽取 {len(batch_ips)} 个 IP "
-            f"(HK/JP/SG {from_pref} / zip其它 {from_other} / cidr {from_cidr})，"
-            f"剩余 HK/JP/SG={pref_rem - from_pref}，累计收集 {len(collected)}/{target}"
+            f"(HK/JP/SG {from_pref} / 其他 {from_other})，"
+            f"累计收集 {len(collected)}/{target}"
         )
 
-        logger.info(f"  🌐 HTTP 400 过滤（http://ip:443）...")
+        logger.info(f"  🌐 HTTP 400 过滤...")
         ips_400 = filter_400_ips(batch_ips, max_workers)
         if not ips_400:
-            logger.info(f"  ⏭️ 本轮无 400 IP，继续下一轮")
             continue
 
         logger.info(f"  🔍 TCP 测试...")
         tcp_ok = test_tcp_batch(ips_400, max_workers)
         if not tcp_ok:
-            logger.info(f"  ⏭️ 本轮无 TCP 可用 IP，继续下一轮")
             continue
 
         latency_top = latency_filter(tcp_ok, LATENCY_FILTER_PCT)
@@ -553,8 +518,9 @@ def main():
                 if bw > 0:
                     logger.info(f"    ✅ {ip} 延迟={delay}ms 带宽={bw:.2f}Mbps 评分={score}")
                 else:
-                    logger.info(f"    ⚠️ {ip} 延迟={delay}ms 带宽=0Mbps（跳过）")
+                    logger.info(f"    ⚠️ {ip} 延迟={delay}ms 带宽=0Mbps")
 
+        # 去重
         seen_final = set()
         deduped = []
         for item in collected:
@@ -564,16 +530,16 @@ def main():
         collected = deduped
 
         _save_results(collected, args.output_dir)
-        logger.info(f"  📊 第 {round_num} 轮结束：累计 {len(collected)}/{target} 个优选 IP")
+        logger.info(f"  📊 第 {round_num} 轮结束：累计 {len(collected)}/{target}")
 
     collected.sort(key=lambda x: x[3], reverse=True)
     collected = collected[:target]
 
-    # ===== 查询最终 IP 的地理位置（仅用于控制台展示）=====
-    if collected and not args.skip_geo:
-        logger.info(f"🌍 查询 {len(collected)} 个 IP 的地理位置（仅控制台展示）...")
-        geo_map = batch_geo_lookup([ip for ip, _, _, _ in collected])
-        logger.info(f"✅ 地理信息查询完成：{len(geo_map)} 条")
+    # ===== 最终结果地理信息（利用缓存，无需重复查询）=====
+    final_ips = [ip for ip, _, _, _ in collected]
+    if not args.skip_geo:
+        # 确保缓存中包含最终 IP（通常已经查过）
+        batch_geo_lookup(final_ips)
 
     _save_results(collected, args.output_dir)
 
@@ -581,17 +547,16 @@ def main():
     print(f"\n{'='*60}")
     print(f"✅ 完成！共 {len(collected)} 个优选 IP，耗时 {elapsed}s")
     print(f"  测试轮次: {round_num} | 累计测试: {len(seen_ips)} 个 IP"
-          f"（HK/JP/SG {cnt_pref} / zip其它 {cnt_other} / cidr {cnt_cidr}）")
-    print(f"📄 输出文件: generated_ips.txt, IPlist.txt, IPlist-Pro.txt, Ranking.txt（均为一行一个 IP）")
+          f"（HK/JP/SG {cnt_pref} / 其他 {cnt_other}）")
+    print(f"📄 输出文件: generated_ips.txt, IPlist.txt, IPlist-Pro.txt, Ranking.txt")
     print(f"{'='*60}")
 
-    # ===== 控制台打印最终排名（含地区）=====
     if collected:
-        print("\n🏆 最终优选 IP（含地区，仅控制台展示）:")
+        print("\n🏆 最终优选 IP（地区以 API 查询为准）:")
         for i, (ip, delay, bw, score) in enumerate(collected, 1):
             print(
                 f"  [{i:>2}/{len(collected)}] {ip:<16} "
-                f"地区={_geo_brief(geo_map, ip):<20} "
+                f"地区={_geo_brief(geo_cache, ip):<20} "
                 f"延迟={delay:>4}ms 带宽={bw:>6.2f}Mbps 评分={score}"
             )
 
