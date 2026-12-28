@@ -53,7 +53,7 @@ BANDWIDTH_TIMEOUT = 15
 LATENCY_FILTER_PCT = 30
 
 # ===== zip.cm 源配置（仅提取 IP，不解析 location）=====
-ZIP_CM_URL = "https://zip.cm.edu.kg/all.txt"
+ZIP_CM_URL = "https://countrymerge.pages.dev/all.txt"
 
 # ===== ip.sb 地理查询配置 =====
 IP_SB_GEOIP_URL = "https://api.ip.sb/geoip/{ip}"
