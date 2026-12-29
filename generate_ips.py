@@ -59,7 +59,7 @@ IP_API_BATCH_URL = "http://ip-api.com/batch"
 IP_API_FIELDS = "status,query,country,countryCode,regionName,city"
 GEO_BATCH_SIZE = 100          # ip-api.com /batch 单次上限 100
 GEO_BATCH_DELAY = 4.0         # 免费批量接口 15 次/分钟 → 约 4 秒/次
-PREFERRED_COUNTRY_CODES = {"HK", "JP", "SG"}
+PREFERRED_COUNTRY_CODES = {"HK", "JP", "SG", "KR", "TW"}
 MAX_GEO_LOOKUP = 3000         # 最多对多少个候选 IP 做地区查询（防止 CIDR 过大）
 
 # ===== 会话 =====
