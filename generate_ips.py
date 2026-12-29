@@ -461,7 +461,7 @@ def main():
     parser.add_argument("--skip-colo", action="store_true",
                         help="跳过 colo 检查（地区仅依赖 zip.cm location）")
     parser.add_argument("--output-dir", default=".")
-    parser.add_argument("--target-count", type=int, default=16)
+    parser.add_argument("--target-count", type=int, default=100)
     parser.add_argument("--zip-cm-url", default=ZIP_CM_URL)
     parser.add_argument("--no-zip-cm", action="store_true")
     args = parser.parse_args()
