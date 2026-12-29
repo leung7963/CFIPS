@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-CFIPS 优选 IP 采集器（colo 地区判定版）
+CFIPS 优选 IP 采集器（colo 地区判定版） 
 =======================================
 核心变化：
 - 地区判定改用 `https://<ip>/cdn-cgi/trace` 的 colo 代码（实测落点机房）
