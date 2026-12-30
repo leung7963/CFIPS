@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-CFIPS 优选 IP 采集器（HK 严格优先版）
-======================================
-- 地区判定：https://<ip>/cdn-cgi/trace 的 colo 代码（HKG=香港）+ zip.cm location
-- 只有 HKG 算优先地区，其余一律作为兜底
-- 主循环条件：HK 未达 target 就继续；HK 满则提前结束
-- 输出：HK 在前，其他补足
+CFIPS 优选 IP 采集器（HK/JP/SG/KR/TW 优先版）
+==============================================
+- 地区判定：https://<ip>/cdn-cgi/trace 的 colo + zip.cm location
+- 优先地区：HK / JP / SG / KR / TW
+- 主循环条件：优先地区未达 target 就继续；优先地区满则提前结束
+- 输出：优先地区在前，其他地区补足
 """
 
 import os
@@ -51,9 +51,16 @@ LATENCY_FILTER_PCT = 30
 # ===== zip.cm 源 =====
 ZIP_CM_URL = "https://zip.cm.edu.kg/all.txt"
 
-# ===== 地区判定（只认 HK）=====
-PREFERRED_COLOS = {"HKG"}                                  # 只认香港机房
-PREFERRED_LOCATION_KEYWORDS = ("HK", "HONGKONG", "HONG KONG")  # 只认 HK 标注
+# ===== 地区判定（HK/JP/SG/KR/TW 优先）=====
+# HKG=香港, NRT=东京, KIX=大阪, SIN=新加坡, ICN=首尔, TPE=台北
+PREFERRED_COLOS = {"HKG", "NRT", "KIX", "SIN", "ICN", "TPE"}
+PREFERRED_LOCATION_KEYWORDS = (
+    "HK", "HONGKONG", "HONG KONG",
+    "JP", "JAPAN", "TOKYO", "OSAKA",
+    "SG", "SINGAPORE",
+    "KR", "KOREA", "SEOUL",
+    "TW", "TAIWAN", "TAIPEI",
+)
 
 MAX_CIDR_EXPAND = 20000  # 单个 CIDR 超过这个地址数自动抽样
 
@@ -95,7 +102,6 @@ def fetch_cloudflare_cidrs():
 
 # ===== 从 zip.cm 获取 IP（保留 location 字段）=====
 def fetch_ips_from_zip_cm(url=ZIP_CM_URL):
-    """返回 [(ip, location), ...]，只保留端口 443 的 IP。"""
     result = []
     try:
         resp = session.get(url, timeout=15)
@@ -156,7 +162,7 @@ def generate_ips_from_cidr(cidr, sample=0):
     return [str(ip) for ip in net.hosts()]
 
 
-# ===== colo 检查（Cloudflare trace）=====
+# ===== colo 检查 =====
 def check_colo(ip, timeout=TRACE_TIMEOUT):
     try:
         resp = session.get(
@@ -208,7 +214,7 @@ def is_preferred_location(loc):
 
 
 def is_preferred_ip(ip):
-    """只有 HKG / HK 标注才算优先。"""
+    """HKG/NRT/KIX/SIN/ICN/TPE 或 location 含 HK/JP/SG/KR/TW 即优先。"""
     g = geo_cache.get(ip, {})
     if g.get("colo") in PREFERRED_COLOS:
         return True
@@ -309,23 +315,23 @@ def test_tcp_batch(ips, max_workers=MAX_WORKERS):
     return available
 
 
-# ===== 延迟筛选（HK 全保留，其他按百分比截断）=====
-def latency_filter_with_priority(ip_delay_list, percentage=LATENCY_FILTER_PCT, hk_max=80):
+# ===== 延迟筛选（优先地区全保留，其他按百分比截断）=====
+def latency_filter_with_priority(ip_delay_list, percentage=LATENCY_FILTER_PCT, pref_max=80):
     if not ip_delay_list:
         return []
 
-    hk = [x for x in ip_delay_list if is_preferred_ip(x[0])]
+    pref = [x for x in ip_delay_list if is_preferred_ip(x[0])]
     other = [x for x in ip_delay_list if not is_preferred_ip(x[0])]
 
-    if len(hk) > hk_max:
-        hk.sort(key=lambda x: x[1])
-        hk = hk[:hk_max]
+    if len(pref) > pref_max:
+        pref.sort(key=lambda x: x[1])
+        pref = pref[:pref_max]
 
     other_sorted = sorted(other, key=lambda x: x[1])
     keep_n = max(1, int(len(other_sorted) * percentage / 100))
     kept_other = other_sorted[:keep_n]
 
-    return hk + kept_other
+    return pref + kept_other
 
 
 # ===== 带宽测试 =====
@@ -415,18 +421,18 @@ def _save_results(collected, output_dir):
             f.write(f"{ip}\n")
 
 
-# ===== 合并：HK 优先，其他补足 =====
-def merge_priority_hk_first(collected, target):
-    hk = [x for x in collected if is_preferred_ip(x[0])]
+# ===== 合并：优先地区优先，其他补足 =====
+def merge_priority_first(collected, target):
+    pref = [x for x in collected if is_preferred_ip(x[0])]
     other = [x for x in collected if not is_preferred_ip(x[0])]
-    hk.sort(key=lambda x: x[3], reverse=True)
+    pref.sort(key=lambda x: x[3], reverse=True)
     other.sort(key=lambda x: x[3], reverse=True)
-    return (hk + other)[:target]
+    return (pref + other)[:target]
 
 
 # ===== 主程序 =====
 def main():
-    parser = argparse.ArgumentParser(description="CFIPS 优选 IP 采集器（HK 严格优先版）")
+    parser = argparse.ArgumentParser(description="CFIPS 优选 IP 采集器（HK/JP/SG/KR/TW 优先）")
     parser.add_argument("--cidr", nargs="+", default=None)
     parser.add_argument("--sample", type=int, default=0,
                         help=f"从 CIDR 随机抽样 N 个 IP（0=全部，超 {MAX_CIDR_EXPAND} 自动抽样）")
@@ -437,7 +443,7 @@ def main():
     parser.add_argument("--skip-colo", action="store_true",
                         help="跳过 colo 检查（地区仅依赖 zip.cm location）")
     parser.add_argument("--output-dir", default=".")
-    parser.add_argument("--target-count", type=int, default=100)
+    parser.add_argument("--target-count", type=int, default=16)
     parser.add_argument("--zip-cm-url", default=ZIP_CM_URL)
     parser.add_argument("--no-zip-cm", action="store_true")
     args = parser.parse_args()
@@ -477,22 +483,22 @@ def main():
         sys.exit(1)
     logger.info(f"📦 总候选（去重后）: {len(all_candidates)}")
 
-    # 4. zip.cm 已知 HK（只认 HK）
-    zip_hk_ips = [ip for ip in zip_ips
-                  if is_preferred_location(zip_location_cache.get(ip, ""))]
-    logger.info(f"🎯 zip.cm 已知 HK IP: {len(zip_hk_ips)}")
+    # 4. zip.cm 已知优先地区
+    zip_pref_ips = [ip for ip in zip_ips
+                    if is_preferred_location(zip_location_cache.get(ip, ""))]
+    logger.info(f"🎯 zip.cm 已知优先地区 IP: {len(zip_pref_ips)}")
 
-    # ===== 主循环：HK 未满就继续 =====
+    # ===== 主循环：优先地区未满就继续 =====
     round_num = 0
-    collected_hk = []
+    collected_pref = []
     collected_other = []
     seen_ips = set()
 
-    while len(collected_hk) < target:
+    while len(collected_pref) < target:
         remaining = [ip for ip in all_candidates if ip not in seen_ips]
         if not remaining:
             logger.warning(
-                f"⚠️ 候选池耗尽，HK 收集到 {len(collected_hk)}/{target}，"
+                f"⚠️ 候选池耗尽，优先地区收集到 {len(collected_pref)}/{target}，"
                 f"剩余名额用其他地区补足"
             )
             break
@@ -500,9 +506,9 @@ def main():
         round_num += 1
         batch_size = min(max(target * 3, 50), len(remaining))
         batch_ips = []
-        hint_avail = [ip for ip in zip_hk_ips if ip not in seen_ips]
+        hint_avail = [ip for ip in zip_pref_ips if ip not in seen_ips]
         if hint_avail:
-            # 已知 HK 全抽
+            # 已知优先地区全抽
             n = min(len(hint_avail), batch_size)
             batch_ips.extend(random.sample(hint_avail, n))
         need = batch_size - len(batch_ips)
@@ -519,7 +525,7 @@ def main():
         seen_ips.update(batch_ips)
         logger.info(
             f"\n🔄 第 {round_num} 轮：抽取 {len(batch_ips)} 个 IP，"
-            f"HK 累计 {len(collected_hk)}/{target}"
+            f"优先地区累计 {len(collected_pref)}/{target}"
         )
 
         logger.info("  🌐 HTTP 400 过滤...")
@@ -538,8 +544,9 @@ def main():
             if need_colo:
                 logger.info(f"  🌍 colo 检查（{len(need_colo)} 个 IP）...")
                 batch_check_colo(need_colo, args.trace_workers)
-            hk_now = sum(1 for ip, _ in tcp_ok if is_preferred_ip(ip))
-            logger.info(f"    🎯 本轮 HK: {hk_now} | 其他: {len(tcp_ok) - hk_now}")
+            pref_now = sum(1 for ip, _ in tcp_ok if is_preferred_ip(ip))
+            logger.info(f"    🎯 本轮优先(HK/JP/SG/KR/TW): {pref_now} | "
+                        f"其他: {len(tcp_ok) - pref_now}")
 
         latency_top = latency_filter_with_priority(tcp_ok, LATENCY_FILTER_PCT)
         logger.info(f"  🔍 延迟筛选后: {len(latency_top)} 个 IP")
@@ -554,35 +561,36 @@ def main():
         # 分桶
         for item in results:
             if is_preferred_ip(item[0]):
-                collected_hk.append(item)
+                collected_pref.append(item)
             else:
                 collected_other.append(item)
 
-        snapshot = merge_priority_hk_first(
-            collected_hk + collected_other, target
+        snapshot = merge_priority_first(
+            collected_pref + collected_other, target
         )
         _save_results(snapshot, args.output_dir)
         logger.info(
-            f"  📊 第 {round_num} 轮：HK={len(collected_hk)} "
+            f"  📊 第 {round_num} 轮：优先={len(collected_pref)} "
             f"其他={len(collected_other)} → 目标={target}"
         )
 
-    # 最终：HK 优先，其他补足
-    collected = merge_priority_hk_first(
-        collected_hk + collected_other, target
+    # 最终：优先地区优先，其他补足
+    collected = merge_priority_first(
+        collected_pref + collected_other, target
     )
     _save_results(collected, args.output_dir)
 
     elapsed = round(time.time() - start, 1)
     print(f"\n{'='*60}")
     print(f"✅ 完成！共 {len(collected)} 个优选 IP，耗时 {elapsed}s")
-    print(f"  HK: {len(collected_hk)} | 其他: {len(collected_other)} | "
-          f"轮次: {round_num} | 测试过: {len(seen_ips)}")
+    print(f"  优先(HK/JP/SG/KR/TW): {len(collected_pref)} | "
+          f"其他: {len(collected_other)} | 轮次: {round_num} | "
+          f"测试过: {len(seen_ips)}")
     print(f"📄 输出: generated_ips.txt, IPlist.txt, IPlist-Pro.txt, Ranking.txt")
     print(f"{'='*60}")
 
     if collected:
-        print("\n🏆 最终优选（HK 严格优先）:")
+        print("\n🏆 最终优选（HK/JP/SG/KR/TW 优先）:")
         for i, (ip, delay, bw, score) in enumerate(collected, 1):
             mark = "★" if is_preferred_ip(ip) else " "
             print(f"  {mark}[{i:>2}/{len(collected)}] {ip:<16} "
